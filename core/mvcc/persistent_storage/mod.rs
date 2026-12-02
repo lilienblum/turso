@@ -137,6 +137,15 @@ pub trait DurableStorage: Send + Sync + Debug {
     fn encryption_ctx(&self) -> Option<EncryptionContext> {
         None
     }
+
+    /// Encryption settings used to size a physical frame in this storage's log.
+    /// Custom writers using a different encrypted chunk size must report it here.
+    fn replication_payload_format(&self) -> (Option<EncryptionContext>, usize) {
+        (
+            self.encryption_ctx(),
+            logical_log::ENCRYPTED_PAYLOAD_CHUNK_SIZE,
+        )
+    }
 }
 
 pub struct Storage {
@@ -267,6 +276,14 @@ impl DurableStorage for Storage {
 
     fn encryption_ctx(&self) -> Option<EncryptionContext> {
         self.logical_log.read().encryption_ctx().cloned()
+    }
+
+    fn replication_payload_format(&self) -> (Option<EncryptionContext>, usize) {
+        let log = self.logical_log.read();
+        (
+            log.encryption_ctx().cloned(),
+            log.encrypted_payload_chunk_size,
+        )
     }
 
     /// Lock-free: reads shadowed atomics only.

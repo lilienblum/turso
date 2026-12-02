@@ -8794,8 +8794,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.storage.sync(crate::io::FileSyncType::FullFsync)
     }
 
-    pub(super) fn replication_cipher(&self) -> Option<crate::EncryptionContext> {
-        self.storage.encryption_ctx()
+    pub(super) fn replication_payload_format(&self) -> (Option<crate::EncryptionContext>, usize) {
+        self.storage.replication_payload_format()
     }
 
     pub fn logical_log_offset(&self) -> u64 {

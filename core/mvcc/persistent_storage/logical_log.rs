@@ -597,7 +597,7 @@ pub struct LogicalLog {
     encryption_ctx: Option<EncryptionContext>,
     /// Plaintext bytes per encrypted payload chunk. Production uses the fixed format constant;
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
-    encrypted_payload_chunk_size: usize,
+    pub(super) encrypted_payload_chunk_size: usize,
     max_appended_commit_ts: u64,
     // Allocated only when a replication consumer first asks for this generation.
     // Outstanding sync completions hold their own reference across log rotation.
@@ -1662,8 +1662,8 @@ impl FrameHeader {
         let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
         let u64_at = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
         let (extension_size, extension_record_count, frame_flags) = match bytes.len() {
-            TX_HEADER_SIZE => (0, 0, 0),
-            TX_EXT_HEADER_SIZE => {
+            TX_HEADER_SIZE if u32_at(0) == FRAME_MAGIC => (0, 0, 0),
+            TX_EXT_HEADER_SIZE if u32_at(0) == EXT_FRAME_MAGIC => {
                 let size = usize::try_from(u64_at(24)).ok()?;
                 let count = u32_at(32);
                 let flags = u32_at(36);
@@ -1695,6 +1695,7 @@ impl LogHeader {
         &self,
         prefix: &[u8],
         cipher: Option<&EncryptionContext>,
+        encrypted_chunk_size: usize,
     ) -> Result<usize> {
         let invalid = || LimboError::Corrupt("invalid MVCC replication frame header".into());
         let size = FrameHeader::size(prefix, self.version).ok_or_else(invalid)?;
@@ -1705,9 +1706,10 @@ impl LogHeader {
             .checked_add(frame.extension_size)
             .ok_or_else(invalid)?;
         let stored_body = match cipher {
+            Some(_) if encrypted_chunk_size == 0 => return Err(invalid()),
             Some(cipher) => encrypted_payload_blob_size(
                 body,
-                ENCRYPTED_PAYLOAD_CHUNK_SIZE,
+                encrypted_chunk_size,
                 cipher.tag_size(),
                 cipher.nonce_size(),
             )?,
@@ -7071,6 +7073,24 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn frame_header_decode_requires_the_magic_for_its_header_length() {
+        for (size, expected_magic) in [
+            (TX_HEADER_SIZE, FRAME_MAGIC),
+            (TX_EXT_HEADER_SIZE, EXT_FRAME_MAGIC),
+        ] {
+            let mut bytes = vec![0; size];
+            for magic in [FRAME_MAGIC, EXT_FRAME_MAGIC, 0] {
+                bytes[..4].copy_from_slice(&magic.to_le_bytes());
+                assert_eq!(
+                    super::FrameHeader::decode(&bytes, 0).is_some(),
+                    magic == expected_magic
+                );
+            }
+        }
+        assert!(super::FrameHeader::decode(&[0; 3], 0).is_none());
+    }
+
     /// What this test checks: Test-only chunk-size overrides affect both encrypted writing and
     /// streaming recovery, so fuzz tests can exercise smaller chunk boundaries without changing
     /// the production format constant.
@@ -7112,6 +7132,29 @@ mod tests {
             file.size().unwrap() as usize,
             LOG_HDR_SIZE + TX_HEADER_SIZE + expected_blob_size + TX_TRAILER_SIZE
         );
+
+        // Export must stop at precisely the same byte as the writer, including
+        // a separate nonce and tag for the second, partially filled chunk.
+        use crate::mvcc::persistent_storage::{DurableStorage, Storage};
+        let storage = Storage::new(file.clone(), io.clone(), Some(enc_ctx.clone()));
+        *storage.logical_log.write() = LogicalLog::new_with_payload_chunk_size(
+            file.clone(),
+            io.clone(),
+            Some(enc_ctx.clone()),
+            TEST_CHUNK_SIZE,
+        );
+        let (cipher, chunk_size) = storage.replication_payload_format();
+        let image = read_file_bytes(file.clone(), &io);
+        let header = LogHeader::decode(&image[..LOG_HDR_SIZE]).unwrap();
+        let frame = &image[LOG_HDR_SIZE..];
+        assert_eq!(chunk_size, TEST_CHUNK_SIZE);
+        assert_eq!(
+            header
+                .stored_frame_size(frame, cipher.as_ref(), chunk_size)
+                .unwrap(),
+            frame.len()
+        );
+        assert!(header.stored_frame_size(frame, cipher.as_ref(), 0).is_err());
 
         let ops = parse_only_encrypted_tx_ops_with_chunk_size_for_test(
             file,

@@ -216,6 +216,23 @@ fn test_mvcc_custom_durable_storage_injected(tmp_db: TempDatabase) -> anyhow::Re
     // The MVCC commit must call the injected DurableStorage::log_tx().
     assert_that!(recording.saw_log_tx()).is_true();
 
+    // The wrapper does not track a post-sync replication cursor or override
+    // the native payload format. Its explicit quiescent flush must still export
+    // complete frames using the default format and recovered logical offset.
+    use turso_core::mvcc::replication::MvccLogRead;
+    conn.pragma_update("fullfsync", 1)?;
+    conn.pragma_update("synchronous", "FULL")?;
+    conn.pragma_query("wal_checkpoint(TRUNCATE)")?;
+    let cursor = conn.with_mvcc_replication_snapshot(|cursor| Ok(cursor.clone()))?;
+    conn.execute("INSERT INTO t VALUES (2)")?;
+    let MvccLogRead::Batch { end, bytes } = conn.read_mvcc_replication_log(&cursor, 64 * 1024)?
+    else {
+        anyhow::bail!("custom storage lost the native frame");
+    };
+    assert!(!bytes.is_empty());
+    assert_eq!(end.offset - cursor.offset, bytes.len() as u64);
+    assert_eq!(end.offset, recording.inner.logical_log_offset());
+
     conn.close()?;
     Ok(())
 }

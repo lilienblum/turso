@@ -262,11 +262,12 @@ fn read_prefix(
     let available = owned - after.offset;
     let read_len = available.min(max_bytes.saturating_add(TX_EXT_HEADER_SIZE) as u64) as usize;
     let mut bytes = read_range(io, file, after.offset, read_len)?;
-    let cipher = store.replication_cipher();
+    let (cipher, encrypted_chunk_size) = store.replication_payload_format();
     let mut end = after.clone();
     let mut accepted = 0;
     while end.offset < owned {
-        let size = header.stored_frame_size(&bytes[accepted..], cipher.as_ref())?;
+        let size =
+            header.stored_frame_size(&bytes[accepted..], cipher.as_ref(), encrypted_chunk_size)?;
         if size as u64 > owned - end.offset {
             return Err(LimboError::Corrupt(
                 "torn frame within the published MVCC log".into(),
