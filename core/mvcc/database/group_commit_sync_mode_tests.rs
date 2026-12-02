@@ -37,9 +37,17 @@ fn mvcc_replication_waits_for_a_successful_full_sync() {
         let (end, bytes) = exported(&reader, &cursor);
         assert_eq!(end, confirmed_end);
         assert_eq!(bytes, confirmed_bytes);
-        let (end, bytes) = exported(&reader, &confirmed_end);
-        assert_eq!(end, confirmed_end);
-        assert!(bytes.is_empty());
+        match reader
+            .read_mvcc_replication_log(&confirmed_end, 4096)
+            .unwrap()
+        {
+            MvccLogRead::Batch { end, bytes } => {
+                assert_eq!(end, confirmed_end);
+                assert!(bytes.is_empty());
+            }
+            MvccLogRead::Unsynced { tail_bytes } => assert!(tail_bytes > 0),
+            other => panic!("unexpected result: {other:?}"),
+        }
         assert_eq!(io.syncs.load(Ordering::Acquire), syncs);
     };
     writer.execute("BEGIN CONCURRENT").unwrap();
@@ -92,12 +100,12 @@ fn mvcc_replication_requires_device_flush_for_new_apple_log_frames() {
     writer.execute("PRAGMA fullfsync=0").unwrap();
     writer.execute("INSERT INTO t VALUES (2)").unwrap();
     let syncs = io.syncs.load(Ordering::Acquire);
-    let (unchanged, bytes) = exported(&reader, &first);
-    assert_eq!(unchanged, first);
-    assert!(bytes.is_empty());
+    assert!(
+        matches!(reader.read_mvcc_replication_log(&first, 4096).unwrap(),
+        MvccLogRead::Unsynced { tail_bytes } if tail_bytes > 0)
+    );
     assert_eq!(io.syncs.load(Ordering::Acquire), syncs);
-    writer.execute("PRAGMA fullfsync=1").unwrap();
-    writer.execute("INSERT INTO t VALUES (3)").unwrap();
+    reader.sync_mvcc_commit_log().unwrap();
     let (end, suffix) = exported(&reader, &first);
     assert!(end.offset > first.offset);
     assert_eq!(suffix.len() as u64, end.offset - first.offset);
@@ -178,6 +186,37 @@ fn mvcc_replication_ignores_unowned_tail_and_rejects_a_torn_owned_frame() {
         Err(_) | Ok(MvccLogRead::SnapshotRequired) => {}
         Ok(_) => panic!("torn owned frame accepted without requiring recovery"),
     }
+}
+
+#[test]
+fn mvcc_replication_reads_short_positive_preads_to_completion() {
+    let (_db, conn, io, start) = replication_fixture("mvcc-replication-short-pread.db");
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let expected = exported(&conn, &start);
+    io.max_log_read.store(3, Ordering::Release);
+    assert_eq!(exported(&conn, &start), expected);
+}
+
+#[test]
+fn mvcc_replication_persisted_cursor_roundtrip_rejects_invalid_boundaries() {
+    let (_db, conn, _, start) = replication_fixture("mvcc-replication-cursor.db");
+    let bytes = start.to_bytes();
+    assert_eq!(MvccLogCursor::from_bytes(&bytes).unwrap(), start);
+    for n in 0..bytes.len() {
+        assert!(MvccLogCursor::from_bytes(&bytes[..n]).is_err());
+    }
+    let mut wrong = bytes;
+    wrong[3] = b'2';
+    assert!(MvccLogCursor::from_bytes(&wrong).is_err());
+    let mut wrong = bytes;
+    wrong[12] ^= 1;
+    assert!(MvccLogCursor::from_bytes(&wrong).is_err());
+    let mut wrong = bytes;
+    *wrong.last_mut().unwrap() ^= 1;
+    assert!(MvccLogCursor::from_bytes(&wrong).is_err());
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let (end, _) = exported(&conn, &start);
+    assert_eq!(MvccLogCursor::from_bytes(&end.to_bytes()).unwrap(), end);
 }
 
 #[test]
@@ -496,6 +535,9 @@ fn exported(conn: &Connection, after: &MvccLogCursor) -> (MvccLogCursor, Vec<u8>
     match conn.read_mvcc_replication_log(after, 4096).unwrap() {
         MvccLogRead::Batch { end, bytes } => (end, bytes),
         MvccLogRead::SnapshotRequired => panic!("unexpected log generation change"),
+        MvccLogRead::Unsynced { tail_bytes } => {
+            panic!("{tail_bytes} bytes still need a device flush")
+        }
         MvccLogRead::LimitExceeded { required_bytes } => {
             panic!("unexpected frame size {required_bytes}")
         }
@@ -552,6 +594,7 @@ fn step_until_done(stmt: &mut Statement) {
 #[derive(Default)]
 struct SyncCountingIo {
     inner: MemoryIO,
+    max_log_read: Arc<AtomicUsize>,
     syncs: Arc<AtomicUsize>,
     next_log_sync: Arc<Mutex<Option<LogSync>>>,
     hold_wal_header: Arc<Mutex<Option<mpsc::Sender<(Completion, i32)>>>>,
@@ -570,6 +613,7 @@ impl IO for SyncCountingIo {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
         Ok(Arc::new(SyncCountingFile {
             inner: self.inner.open_file(path, flags, direct)?,
+            max_log_read: path.ends_with("-log").then(|| self.max_log_read.clone()),
             syncs: self.syncs.clone(),
             next_log_sync: path.ends_with("-log").then(|| self.next_log_sync.clone()),
             hold_wal_header: path.ends_with(".db").then(|| self.hold_wal_header.clone()),
@@ -589,6 +633,7 @@ enum LogSync {
 }
 
 struct SyncCountingFile {
+    max_log_read: Option<Arc<AtomicUsize>>,
     inner: Arc<dyn File>,
     syncs: Arc<AtomicUsize>,
     next_log_sync: Option<Arc<Mutex<Option<LogSync>>>>,
@@ -603,6 +648,23 @@ impl File for SyncCountingFile {
         self.inner.unlock_file()
     }
     fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+        if let Some(limit) = self
+            .max_log_read
+            .as_ref()
+            .map(|n| n.load(Ordering::Acquire))
+            .filter(|n| *n > 0)
+        {
+            let original = c.clone();
+            let short = Completion::new_read(c.as_read().buf_arc(), move |result| {
+                match result {
+                    Ok((_, n)) => original.complete(n.min(limit as i32)),
+                    Err(e) => original.error(e),
+                }
+                None
+            });
+            self.inner.pread(pos, short)?;
+            return Ok(c);
+        }
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {

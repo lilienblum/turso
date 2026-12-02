@@ -7,6 +7,11 @@
 //! VFS must implement durable file sync. The source process must own the files
 //! exclusively. Finish capture before using raw WAL injection, external restore
 //! or another operation that can rewrite them outside the MVCC transaction gate.
+//!
+//! A transaction that returns an I/O error during COMMIT can still appear in
+//! this stream after a later successful device flush. Its client outcome is
+//! indeterminate. Resolve it using an application receipt before retrying.
+//! The receiver contract in `core/mvcc/replication/README.md` describes cold installation and catch-up.
 
 use super::persistent_storage::logical_log::{
     derive_initial_crc, frame_trailer, LogHeader, LOG_HDR_SIZE, TX_EXT_HEADER_SIZE,
@@ -17,6 +22,7 @@ use crate::sync::Arc;
 use crate::{Buffer, Completion, Connection, File, LimboError, MvStore, Result, SyncMode, IO};
 
 /// A complete native frame boundary, including its generation and checksum chain.
+/// Persist the result of `to_bytes` with the matching authenticated checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MvccLogCursor {
     /// Persistent MVCC timestamp included in the checkpoint database. Startup can
@@ -27,11 +33,58 @@ pub struct MvccLogCursor {
     pub crc32c: u32,
 }
 
+impl MvccLogCursor {
+    /// Versioned, little-endian wire encoding. The raw native log header is
+    /// included verbatim so the consumer can recreate the checkpoint's log.
+    pub fn to_bytes(&self) -> [u8; 4 + 8 + LOG_HDR_SIZE + 8 + 4] {
+        let mut bytes = [0; 4 + 8 + LOG_HDR_SIZE + 8 + 4];
+        bytes[..4].copy_from_slice(b"MVC1");
+        bytes[4..12].copy_from_slice(&self.checkpoint_txid.to_le_bytes());
+        let tail = 12 + LOG_HDR_SIZE;
+        bytes[12..tail].copy_from_slice(&self.header);
+        bytes[tail..tail + 8].copy_from_slice(&self.offset.to_le_bytes());
+        bytes[tail + 8..].copy_from_slice(&self.crc32c.to_le_bytes());
+        bytes
+    }
+
+    /// Decode a persisted cursor. Authenticating its association with the
+    /// source database and checkpoint remains the receiver's responsibility.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let bad = || LimboError::InvalidArgument("invalid MVCC cursor encoding".into());
+        let tail = 12 + LOG_HDR_SIZE;
+        if bytes.len() != tail + 12 || &bytes[..4] != b"MVC1" {
+            return Err(bad());
+        }
+        let checkpoint_txid = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+        let header: [u8; LOG_HDR_SIZE] = bytes[12..tail].try_into().unwrap();
+        let native = LogHeader::decode(&header[..])?;
+        let offset = u64::from_le_bytes(bytes[tail..tail + 8].try_into().unwrap());
+        let crc32c = u32::from_le_bytes(bytes[tail + 8..].try_into().unwrap());
+        if checkpoint_txid == 0
+            || offset < LOG_HDR_SIZE as u64
+            || (offset == LOG_HDR_SIZE as u64 && crc32c != derive_initial_crc(native.salt))
+        {
+            return Err(bad());
+        }
+        Ok(Self {
+            checkpoint_txid,
+            header,
+            offset,
+            crc32c,
+        })
+    }
+}
+
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MvccLogRead {
     /// Concatenate these native bytes at the supplied cursor's offset. An empty
     /// batch means the cursor was already at the durable tip.
     Batch { end: MvccLogCursor, bytes: Vec<u8> },
+    /// The confirmed prefix has been drained, but the engine owns additional
+    /// log bytes. No unflushed bytes are returned. Poll again after the writer
+    /// completes FULL sync or explicitly call `sync_mvcc_commit_log`.
+    Unsynced { tail_bytes: u64 },
     /// The source has rotated its log, or no longer has this predecessor.
     SnapshotRequired,
     /// Increase the byte budget to fit the first indivisible transaction.
@@ -84,6 +137,10 @@ impl Connection {
     /// copy/clone the main file before returning, retain `cursor.header` as the
     /// exact initial log, and publish both atomically on the receiver. Keep it
     /// short and do not reenter SQL. Callback errors release the gate.
+    /// A full byte copy holds off writers for the entire copy. Where supported,
+    /// create an independent filesystem clone under the gate and hash, copy or
+    /// upload that clone after return. An open descriptor or hard link alone
+    /// does not preserve a snapshot of the mutable main file.
     pub fn with_mvcc_replication_snapshot<T>(
         &self,
         capture: impl FnOnce(&MvccLogCursor) -> Result<T>,
@@ -306,6 +363,12 @@ fn read_prefix(
             return Ok(MvccLogRead::SnapshotRequired);
         }
     }
+    if bytes.is_empty() && confirmed.is_some_and(|tip| &end == tip) {
+        let tail_bytes = store.logical_log_offset().saturating_sub(end.offset);
+        if tail_bytes > 0 {
+            return Ok(MvccLogRead::Unsynced { tail_bytes });
+        }
+    }
     Ok(MvccLogRead::Batch { end, bytes })
 }
 
@@ -328,16 +391,30 @@ fn read_range(io: &Arc<dyn IO>, file: &dyn File, mut offset: u64, len: usize) ->
     while bytes.len() < len {
         let chunk = (len - bytes.len()).min(1024 * 1024);
         let buffer = Arc::new(Buffer::new_temporary(chunk));
+        use crate::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let read = count.clone();
         let completion = Completion::new_read(buffer.clone(), move |result| match result {
-            Ok((_, actual)) if actual as usize != chunk => Some(CompletionError::IOError(
+            Ok((_, 0)) => Some(CompletionError::IOError(
                 std::io::ErrorKind::UnexpectedEof,
                 "MVCC replication read",
             )),
-            _ => None,
+            Ok((_, actual)) if actual > 0 && (actual as usize) <= chunk => {
+                read.store(actual as usize, Ordering::Release);
+                None
+            }
+            Ok(_) => Some(CompletionError::IOError(
+                std::io::ErrorKind::InvalidData,
+                "invalid MVCC replication read size",
+            )),
+            Err(_) => None,
         });
         io.wait_for_completion(file.pread(offset, completion)?)?;
-        bytes.extend_from_slice(buffer.as_slice());
-        offset += chunk as u64;
+        let count = count.load(Ordering::Acquire);
+        bytes.extend_from_slice(&buffer.as_slice()[..count]);
+        offset = offset
+            .checked_add(count as u64)
+            .ok_or_else(|| LimboError::Corrupt("MVCC replication file offset overflow".into()))?;
     }
     Ok(bytes)
 }
