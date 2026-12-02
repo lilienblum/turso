@@ -149,6 +149,15 @@ impl Connection {
         capture(&cursor)
     }
 
+    pub fn sync_mvcc_commit_log(&self) -> Result<()> {
+        let _mode = self.db.pin_journal_mode()?;
+        let store = self.mvcc_replication_store()?;
+        let _gate = ReplicationGate::shared(&store)?;
+        self.db
+            .io
+            .wait_for_completion(store.sync_replication_log()?)
+    }
+
     /// Read the longest prefix of complete, checksum-verified transactions that
     /// fits the budget. With native encryption the payloads remain ciphertext.
     /// Uses the engine-owned, synced append boundary, excluding any unowned suffix.

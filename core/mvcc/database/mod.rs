@@ -4994,7 +4994,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 ReadPersistentTxTsMaxState::Start => {
                     let query_result = connection.query(format!(
                         "SELECT v FROM {MVCC_META_TABLE_NAME}
-                         WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
+                         WHERE rowid = 1 AND k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
                     ));
                     let maybe_stmt = match query_result {
                         Ok(stmt) => stmt,

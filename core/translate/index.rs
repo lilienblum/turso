@@ -72,7 +72,7 @@ fn validate(
     if RESERVED_TABLE_PREFIXES
         .iter()
         .any(|prefix| idx_name.starts_with(prefix) || tbl_name.starts_with(prefix))
-        && !connection.is_nested_stmt()
+        && !connection.can_modify_internal_table(tbl_name)
     {
         bail_parse_error!(
             "Object name reserved for internal use: {}",

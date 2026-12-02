@@ -2897,6 +2897,76 @@ fn test_bootstrap_completes_interrupted_checkpoint_with_committed_wal() {
 }
 
 #[test]
+fn mvcc_commit_receipts_restore_atomically_from_encrypted_frames() {
+    use crate::mvcc::replication::MvccLogRead;
+
+    let key = "2a".repeat(32);
+    let db = MvccTestDbNoConn::new_encrypted(&key);
+    let writer = db.connect();
+    writer.execute("PRAGMA fullfsync=1").unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("INSERT INTO t VALUES(1)").unwrap();
+    writer.stage_mvcc_commit_receipt(1, [1; 16]).unwrap();
+    writer.execute("COMMIT").unwrap();
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let (cursor, image) = writer
+        .with_mvcc_replication_snapshot(|cursor| {
+            Ok((
+                cursor.clone(),
+                std::fs::read(db.path.as_ref().unwrap()).unwrap(),
+            ))
+        })
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("INSERT INTO t VALUES(2)").unwrap();
+    writer.stage_mvcc_commit_receipt(2, [2; 16]).unwrap();
+    writer.execute("COMMIT").unwrap();
+    let MvccLogRead::Batch { bytes, .. } = writer.read_mvcc_replication_log(&cursor, 4096).unwrap()
+    else {
+        panic!("missing committed frame")
+    };
+    assert!(!bytes.is_empty());
+    for (tail_len, expected) in [(bytes.len() - 1, 1), (bytes.len(), 2)] {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("restored.db");
+        std::fs::write(&path, &image).unwrap();
+        std::fs::write(
+            path.with_extension("db-log"),
+            [&cursor.header[..], &bytes[..tail_len]].concat(),
+        )
+        .unwrap();
+        let restored = Database::open_file_with_flags(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            OpenFlags::default(),
+            db.opts,
+            db.enc_opts.clone(),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let reader = restored
+            .connect_with_encryption(Some(EncryptionKey::from_hex_string(&key).unwrap()))
+            .unwrap();
+        assert_eq!(
+            get_rows(&reader, "SELECT COUNT(*) FROM t")[0][0].as_int(),
+            Some(expected)
+        );
+        assert_eq!(reader.mvcc_commit_receipt(1).unwrap(), Some([1; 16]));
+        assert_eq!(
+            reader.mvcc_commit_receipt(2).unwrap(),
+            (expected == 2).then_some([2; 16])
+        );
+        assert_eq!(
+            reader.latest_mvcc_commit_receipt().unwrap(),
+            Some((expected as u64, [expected as u8; 16]))
+        );
+    }
+}
+
+#[test]
 fn mvcc_replication_rejects_cursor_after_startup_finishes_interrupted_checkpoint() {
     use crate::mvcc::replication::MvccLogRead;
 

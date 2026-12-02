@@ -280,6 +280,123 @@ fn mvcc_replication_snapshot_allows_journal_queries_and_releases_after_error() {
     assert!(reader.with_mvcc_replication_snapshot(|_| Ok(())).is_err());
 }
 
+#[test]
+fn mvcc_commit_receipts_follow_the_user_transaction_and_its_snapshot() {
+    let path = "mvcc-receipts.db";
+    let (db, first, io, start) = replication_fixture(path);
+    let second = db.connect().unwrap();
+    let observer = db.connect().unwrap();
+    let old_reader = db.connect().unwrap();
+    assert!(first.stage_mvcc_commit_receipt(1, [1; 16]).is_err());
+    for (conn, pk) in [(&first, 10), (&second, 20)] {
+        conn.set_sync_mode(SyncMode::Off);
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        conn.execute(format!("INSERT INTO t VALUES ({pk})"))
+            .unwrap();
+    }
+    old_reader.execute("BEGIN").unwrap();
+    assert_eq!(old_reader.latest_mvcc_commit_receipt().unwrap(), None);
+
+    first.stage_mvcc_commit_receipt(1, [1; 16]).unwrap();
+    assert_eq!(first.mvcc_commit_receipt(1).unwrap(), Some([1; 16]));
+    assert_eq!(observer.mvcc_commit_receipt(1).unwrap(), None);
+    first.execute("COMMIT").unwrap();
+    assert_eq!(second.latest_mvcc_commit_receipt().unwrap(), None);
+    assert_eq!(
+        observer.latest_mvcc_commit_receipt().unwrap(),
+        Some((1, [1; 16]))
+    );
+    second.stage_mvcc_commit_receipt(2, [2; 16]).unwrap();
+    second.execute("COMMIT").unwrap();
+    assert_eq!(old_reader.latest_mvcc_commit_receipt().unwrap(), None);
+
+    let syncs = io.syncs.load(Ordering::Acquire);
+    assert_eq!(exported(&observer, &start).0, start);
+    *io.next_log_sync.lock().unwrap() = Some(LogSync::Fail);
+    assert!(observer.sync_mvcc_commit_log().is_err());
+    assert_eq!(exported(&observer, &start).0, start);
+    observer.sync_mvcc_commit_log().unwrap();
+    assert!(exported(&observer, &start).0.offset > start.offset);
+    assert_eq!(io.syncs.load(Ordering::Acquire), syncs + 2);
+    old_reader.execute("COMMIT").unwrap();
+
+    first.execute("BEGIN CONCURRENT").unwrap();
+    first.execute("INSERT INTO t VALUES (30)").unwrap();
+    first.stage_mvcc_commit_receipt(3, [9; 16]).unwrap();
+    first.execute("ROLLBACK").unwrap();
+    assert_eq!(observer.mvcc_commit_receipt(3).unwrap(), None);
+    first.execute("BEGIN CONCURRENT").unwrap();
+    first.execute("INSERT INTO t VALUES (31)").unwrap();
+    first.stage_mvcc_commit_receipt(3, [3; 16]).unwrap();
+    first.execute("COMMIT").unwrap();
+    observer.sync_mvcc_commit_log().unwrap();
+
+    for sql in [
+        "DELETE FROM __turso_internal_mvcc_meta",
+        "UPDATE main.__TURSO_INTERNAL_MVCC_META SET v=0",
+        "INSERT INTO __turso_internal_mvcc_meta VALUES ('commit_receipt', zeroblob(16))",
+        "DROP TABLE __turso_internal_mvcc_meta",
+        "ALTER TABLE __turso_internal_mvcc_meta RENAME TO fake",
+    ] {
+        assert!(observer.execute(sql).is_err(), "{sql}");
+        assert!(observer.prepare_internal(sql).is_err(), "{sql}");
+    }
+    observer.execute("CREATE TRIGGER receipt_test AFTER INSERT ON t BEGIN DELETE FROM __turso_internal_mvcc_meta; END").unwrap();
+    assert!(observer.execute("INSERT INTO t VALUES (40)").is_err());
+    observer.execute("DROP TRIGGER receipt_test").unwrap();
+    assert_eq!(
+        observer.latest_mvcc_commit_receipt().unwrap(),
+        Some((3, [3; 16]))
+    );
+    observer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop((observer, old_reader, first, second, db));
+
+    let reopened = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
+    let reader = reopened.connect().unwrap();
+    assert_eq!(
+        reader.latest_mvcc_commit_receipt().unwrap(),
+        Some((3, [3; 16]))
+    );
+    assert_eq!(reader.mvcc_commit_receipt(1).unwrap(), Some([1; 16]));
+    assert_eq!(reader.mvcc_commit_receipt(2).unwrap(), Some([2; 16]));
+    let mut pks = Vec::new();
+    reader
+        .prepare("SELECT pk FROM t ORDER BY pk")
+        .unwrap()
+        .run_with_row_callback(|row| {
+            pks.push(row.get::<i64>(0)?);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pks, [10, 20, 31]);
+}
+
+#[test]
+fn mvcc_commit_receipt_for_a_conflicting_writer_leaves_no_gap() {
+    let (db, first, _, _) = replication_fixture("mvcc-receipt-conflict.db");
+    let second = db.connect().unwrap();
+    for conn in [&first, &second] {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    }
+    first.stage_mvcc_commit_receipt(1, [1; 16]).unwrap();
+    first.execute("COMMIT").unwrap();
+    second.stage_mvcc_commit_receipt(2, [9; 16]).unwrap();
+    assert!(matches!(
+        second.execute("COMMIT"),
+        Err(crate::LimboError::WriteWriteConflict)
+    ));
+    assert_eq!(first.mvcc_commit_receipt(2).unwrap(), None);
+    first.execute("BEGIN CONCURRENT").unwrap();
+    first.execute("INSERT INTO t VALUES (2)").unwrap();
+    first.stage_mvcc_commit_receipt(2, [2; 16]).unwrap();
+    first.execute("COMMIT").unwrap();
+    assert_eq!(
+        first.latest_mvcc_commit_receipt().unwrap(),
+        Some((2, [2; 16]))
+    );
+}
+
 fn replication_fixture(
     path: &str,
 ) -> (

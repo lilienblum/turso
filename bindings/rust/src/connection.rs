@@ -471,6 +471,38 @@ impl Connection {
         conn.last_insert_rowid()
     }
 
+    /// Stage an application-assigned receipt in the current explicit MVCC write transaction.
+    /// Serialize revision assignment through commit, using a fresh reader for the latest
+    /// committed revision. Roll back the writer if staging fails. Disk sync errors require
+    /// recovery before reusing a revision.
+    pub fn stage_mvcc_commit_receipt(&self, revision: u64, id: [u8; 16]) -> Result<()> {
+        let _operation = self.acquire_exclusive_operation()?;
+        Ok(self
+            .get_inner_connection()?
+            .stage_mvcc_commit_receipt(revision, id)?)
+    }
+
+    /// Look up a receipt in this connection's current snapshot.
+    pub fn mvcc_commit_receipt(&self, revision: u64) -> Result<Option<[u8; 16]>> {
+        let _operation = self.acquire_exclusive_operation()?;
+        Ok(self.get_inner_connection()?.mvcc_commit_receipt(revision)?)
+    }
+
+    /// Read the highest committed revision in this connection's current snapshot.
+    pub fn latest_mvcc_commit_receipt(&self) -> Result<Option<(u64, [u8; 16])>> {
+        let _operation = self.acquire_exclusive_operation()?;
+        Ok(self.get_inner_connection()?.latest_mvcc_commit_receipt()?)
+    }
+
+    /// Flush the engine-owned native log prefix with full device sync. Complete every
+    /// commit to be covered before calling this on a local FULL-mode connection.
+    /// Disable automatic checkpoints on weaker writers and run checkpoints under
+    /// FULL synchronous mode with device flushes enabled.
+    pub fn sync_mvcc_commit_log(&self) -> Result<()> {
+        let _operation = self.acquire_exclusive_operation()?;
+        Ok(self.get_inner_connection()?.sync_mvcc_commit_log()?)
+    }
+
     /// Capture a checkpoint and its matching native log cursor from a local MVCC database.
     ///
     /// Run a blocking TRUNCATE checkpoint first. The callback runs under the engine's

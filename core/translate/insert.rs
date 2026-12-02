@@ -70,7 +70,7 @@ fn validate(
     conn: &Arc<Connection>,
 ) -> Result<()> {
     // Check if this is a system table that should be protected from direct writes
-    if !conn.is_nested_stmt()
+    if !conn.can_modify_internal_table(table_name)
         && !conn.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(table_name)
     {

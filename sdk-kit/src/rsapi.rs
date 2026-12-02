@@ -1190,17 +1190,27 @@ impl TursoConnection {
     pub fn get_query_timeout(&self) -> Duration {
         Duration::from_millis(self.connection.get_query_timeout_ms())
     }
+    pub fn stage_mvcc_commit_receipt(&self, revision: u64, id: [u8; 16]) -> Result<(), TursoError> {
+        self.local_mvcc_operation(|conn| conn.stage_mvcc_commit_receipt(revision, id))
+    }
+
+    pub fn mvcc_commit_receipt(&self, revision: u64) -> Result<Option<[u8; 16]>, TursoError> {
+        self.local_mvcc_operation(|conn| conn.mvcc_commit_receipt(revision))
+    }
+
+    pub fn latest_mvcc_commit_receipt(&self) -> Result<Option<(u64, [u8; 16])>, TursoError> {
+        self.local_mvcc_operation(|conn| conn.latest_mvcc_commit_receipt())
+    }
+
+    pub fn sync_mvcc_commit_log(&self) -> Result<(), TursoError> {
+        self.local_mvcc_operation(|conn| conn.sync_mvcc_commit_log())
+    }
+
     pub fn with_mvcc_replication_snapshot<T>(
         &self,
         capture: impl FnOnce(&turso_core::mvcc::replication::MvccLogCursor) -> turso_core::Result<T>,
     ) -> Result<T, TursoError> {
-        if self.sync_busy.is_some() {
-            return Err(TursoError::Misuse(
-                "MVCC log capture requires a local database".into(),
-            ));
-        }
-        let _guard = self.concurrent_guard.try_use()?;
-        Ok(self.connection.with_mvcc_replication_snapshot(capture)?)
+        self.local_mvcc_operation(|conn| conn.with_mvcc_replication_snapshot(capture))
     }
 
     pub fn read_mvcc_replication_log(
@@ -1208,15 +1218,20 @@ impl TursoConnection {
         after: &turso_core::mvcc::replication::MvccLogCursor,
         max_bytes: usize,
     ) -> Result<turso_core::mvcc::replication::MvccLogRead, TursoError> {
+        self.local_mvcc_operation(|conn| conn.read_mvcc_replication_log(after, max_bytes))
+    }
+
+    fn local_mvcc_operation<T>(
+        &self,
+        op: impl FnOnce(&Arc<Connection>) -> turso_core::Result<T>,
+    ) -> Result<T, TursoError> {
         if self.sync_busy.is_some() {
             return Err(TursoError::Misuse(
-                "MVCC log capture requires a local database".into(),
+                "operation requires a local MVCC database".into(),
             ));
         }
         let _guard = self.concurrent_guard.try_use()?;
-        Ok(self
-            .connection
-            .read_mvcc_replication_log(after, max_bytes)?)
+        Ok(op(&self.connection)?)
     }
 
     pub fn get_auto_commit(&self) -> bool {
