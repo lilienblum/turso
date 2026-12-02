@@ -60,6 +60,15 @@ pub trait DurableStorage: Send + Sync + Debug {
 
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
 
+    /// Subscribe to native post-sync positions. Custom storage may use the
+    /// quiescent, explicitly synced replication path by leaving this unsupported.
+    fn confirmed_replication_cursor(
+        &self,
+        _checkpoint_txid: u64,
+    ) -> Option<crate::mvcc::replication::MvccLogCursor> {
+        None
+    }
+
     /// Called after a logical-log write completed successfully, before the
     /// transaction is made visible by advancing the logical-log offset.
     ///
@@ -213,6 +222,15 @@ impl DurableStorage for Storage {
         self.logical_log.write().sync(sync_type)
     }
 
+    fn confirmed_replication_cursor(
+        &self,
+        checkpoint_txid: u64,
+    ) -> Option<crate::mvcc::replication::MvccLogCursor> {
+        self.logical_log
+            .write()
+            .confirmed_replication_cursor(checkpoint_txid)
+    }
+
     fn update_header(&self) -> Result<Completion> {
         self.logical_log.write().update_header()
     }
@@ -281,9 +299,9 @@ impl DurableStorage for Storage {
     }
 
     fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
-        let mut log = self.logical_log.write();
-        log.offset = offset;
-        log.running_crc = running_crc;
+        self.logical_log
+            .write()
+            .restore_recovered_prefix(offset, running_crc);
         self.shadow_offset_store(offset);
     }
 

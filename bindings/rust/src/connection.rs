@@ -471,6 +471,43 @@ impl Connection {
         conn.last_insert_rowid()
     }
 
+    /// Capture a checkpoint and its matching native log cursor from a local MVCC database.
+    ///
+    /// Run a blocking TRUNCATE checkpoint first. The callback runs under the engine's
+    /// exclusive checkpoint gate. Clone or copy this database's main file in the callback
+    /// and persist the cursor with that exact snapshot. Do network transfers after
+    /// returning. A concurrent transaction or a new commit can require a retry.
+    /// Authenticate the image digest and cursor together before serving a restored
+    /// database. Each stream must have a single source with exclusive write ownership.
+    pub fn with_mvcc_replication_snapshot<T>(
+        &self,
+        capture: impl FnOnce(&turso_core::mvcc::replication::MvccLogCursor) -> turso_core::Result<T>,
+    ) -> Result<T> {
+        let _operation = self.acquire_exclusive_operation()?;
+        Ok(self
+            .get_inner_connection()?
+            .with_mvcc_replication_snapshot(capture)?)
+    }
+
+    /// Read a bounded, confirmed prefix of the local MVCC log following `after`.
+    ///
+    /// Use a dedicated local connection configured with `synchronous=FULL`. On Apple
+    /// also set `fullfsync=1` on every writer. Weaker commits can remain beyond
+    /// the exported position until a subsequent full device flush covers them.
+    /// This operation performs synchronous disk I/O. Resume with the returned cursor.
+    /// When the engine requests a new snapshot, discard the stale continuation and
+    /// obtain a matching checkpoint through [Self::with_mvcc_replication_snapshot].
+    pub fn read_mvcc_replication_log(
+        &self,
+        after: &turso_core::mvcc::replication::MvccLogCursor,
+        max_bytes: usize,
+    ) -> Result<turso_core::mvcc::replication::MvccLogRead> {
+        let _operation = self.acquire_exclusive_operation()?;
+        Ok(self
+            .get_inner_connection()?
+            .read_mvcc_replication_log(after, max_bytes)?)
+    }
+
     /// Flush dirty pages to disk.
     /// This will write the dirty pages to the WAL.
     pub fn cacheflush(&self) -> Result<()> {

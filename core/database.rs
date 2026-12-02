@@ -35,6 +35,7 @@ use crate::{
         page_transform::PageTransform,
         pager::{self, AutoVacuumMode, HeaderRef, HeaderRefMut},
         sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion, TextEncoding, Version},
+        wal::TursoRwLock,
     },
     sync::{
         self,
@@ -610,6 +611,7 @@ pub struct Database<
     F: alloc::ConcurrentAllocator = alloc::DynAllocator,
 > {
     pub(crate) mv_store: ArcSwapOption<mvcc::MvStore<mvcc::MvccClock, A>>,
+    journal_mode_lock: TursoRwLock,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
     pub db_file: Arc<dyn DatabaseStorage>,
@@ -711,7 +713,60 @@ impl fmt::Debug for Database {
     }
 }
 
+pub(crate) struct JournalModeReadGuard<'a>(&'a TursoRwLock);
+
+impl Drop for JournalModeReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
+}
+
+pub(crate) struct JournalModeTransition(Arc<Database>);
+
+impl JournalModeTransition {
+    pub(crate) fn begin_header_write(&self) {
+        self.0.journal_mode_lock.set_value_exclusive(1);
+    }
+
+    pub(crate) fn finish(&self) {
+        self.0.journal_mode_lock.set_value_exclusive(0);
+    }
+}
+
+impl Drop for JournalModeTransition {
+    fn drop(&mut self) {
+        self.0.journal_mode_lock.unlock();
+    }
+}
+
 impl Database {
+    pub(crate) fn pin_journal_mode(&self) -> Result<JournalModeReadGuard<'_>> {
+        if !self.journal_mode_lock.read() {
+            return Err(LimboError::Busy);
+        }
+        let guard = JournalModeReadGuard(&self.journal_mode_lock);
+        self.require_finished_journal_mode()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn begin_journal_mode_transition(self: &Arc<Self>) -> Result<JournalModeTransition> {
+        if !self.journal_mode_lock.write() {
+            return Err(LimboError::Busy);
+        }
+        let guard = JournalModeTransition(self.clone());
+        self.require_finished_journal_mode()?;
+        Ok(guard)
+    }
+
+    fn require_finished_journal_mode(&self) -> Result<()> {
+        if self.journal_mode_lock.get_value() != 0 {
+            return Err(LimboError::InvalidArgument(
+                "reopen the database after an interrupted journal mode header change".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
@@ -763,6 +818,7 @@ impl Database {
 
         let db = Database {
             mv_store,
+            journal_mode_lock: TursoRwLock::new(),
             allocators,
             path,
             wal_path,

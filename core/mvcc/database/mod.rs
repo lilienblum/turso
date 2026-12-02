@@ -4827,6 +4827,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
+    /// Pin this checkpoint generation without stopping SQL reads or appends.
+    pub(super) fn try_begin_replication_read(&self) -> Result<()> {
+        if self.blocking_checkpoint_lock.read() {
+            Ok(())
+        } else {
+            Err(LimboError::Busy)
+        }
+    }
+
     /// Release the MVCC stop-the-world gate acquired by `try_begin_vacuum_gate`.
     pub(crate) fn release_vacuum_gate(&self) {
         self.blocking_checkpoint_lock.unlock();
@@ -8764,6 +8773,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub fn get_logical_log_file(&self) -> Arc<dyn File> {
         self.storage.get_logical_log_file()
+    }
+
+    /// Timestamp recorded by the checkpoint transaction in the database file.
+    pub(super) fn replication_checkpoint_txid(&self) -> u64 {
+        self.durable_txid_max.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn confirmed_replication_cursor(
+        &self,
+    ) -> Option<crate::mvcc::replication::MvccLogCursor> {
+        self.storage
+            .confirmed_replication_cursor(self.replication_checkpoint_txid())
+    }
+
+    pub(super) fn sync_replication_log(&self) -> Result<Completion> {
+        // Register interest before submitting the sync, including on a freshly
+        // truncated database or the first read following process recovery.
+        self.confirmed_replication_cursor();
+        self.storage.sync(crate::io::FileSyncType::FullFsync)
+    }
+
+    pub(super) fn replication_cipher(&self) -> Option<crate::EncryptionContext> {
+        self.storage.encryption_ctx()
     }
 
     pub fn logical_log_offset(&self) -> u64 {

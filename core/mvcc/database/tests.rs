@@ -1781,15 +1781,14 @@ impl MvccTestDbNoConn {
     /// Like `restart`, but returns the error instead of panicking.
     /// Useful for testing wrong-key scenarios.
     pub fn restart_result(&mut self) -> crate::Result<()> {
-        // First let's clear any entries in database manager in order to force restart.
-        // If not, we will load the same database instance again.
-        {
-            let mut manager = DATABASE_MANAGER.lock();
-            manager.clear();
-        }
-        // Now open again.
         let io = Arc::new(PlatformIO::new().unwrap());
         let path = self.path.as_ref().unwrap();
+        // Reopen this file without disturbing unrelated live database instances.
+        if let Ok(file_id) = io.file_id(path) {
+            DATABASE_MANAGER
+                .lock()
+                .remove(&crate::database::DatabaseKey::File(file_id));
+        }
         let db = Database::open_file_with_flags(
             io,
             path,
@@ -2895,6 +2894,91 @@ fn test_bootstrap_completes_interrupted_checkpoint_with_committed_wal() {
     let wal_path = wal_path_for_db(&db_path);
     let wal_len = wal_path.metadata().map(|m| m.len()).unwrap_or(0);
     assert_eq!(wal_len, 0);
+}
+
+#[test]
+fn mvcc_replication_rejects_cursor_after_startup_finishes_interrupted_checkpoint() {
+    use crate::mvcc::replication::MvccLogRead;
+
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let after = {
+        let writer = db.connect();
+        writer.execute("PRAGMA fullfsync=1").unwrap();
+        writer
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let before = writer
+            .with_mvcc_replication_snapshot(|c| Ok(c.clone()))
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES(1)").unwrap();
+        let after = match writer.read_mvcc_replication_log(&before, 4096).unwrap() {
+            MvccLogRead::Batch { end, bytes } if !bytes.is_empty() => end,
+            other => panic!("expected an insert frame, got {other:?}"),
+        };
+        advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &writer);
+        after
+    };
+    db.restart();
+    let source = db.connect();
+    let native_log =
+        std::fs::read(std::path::Path::new(db.path.as_ref().unwrap()).with_extension("db-log"))
+            .unwrap();
+    assert_eq!(&native_log[..LOG_HDR_SIZE], &after.header);
+    assert!(db.get_mvcc_store().replication_checkpoint_txid() > after.checkpoint_txid);
+    assert_eq!(
+        get_rows(&source, "SELECT id FROM t")[0][0].as_int(),
+        Some(1)
+    );
+    assert_eq!(
+        source.read_mvcc_replication_log(&after, 4096).unwrap(),
+        MvccLogRead::SnapshotRequired
+    );
+}
+
+#[test]
+fn mvcc_replication_full_syncs_stream_while_a_reader_keeps_its_snapshot() {
+    use crate::mvcc::replication::MvccLogRead;
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let writer = db.connect();
+    writer.execute("PRAGMA fullfsync=1").unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let source = db.connect();
+    let mut cursor = source
+        .with_mvcc_replication_snapshot(|c| Ok(c.clone()))
+        .unwrap();
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(0)
+    );
+
+    for id in 1..=5 {
+        writer
+            .execute(format!("INSERT INTO t VALUES ({id})"))
+            .unwrap();
+        match source.read_mvcc_replication_log(&cursor, 4096).unwrap() {
+            MvccLogRead::Batch { end, bytes } => {
+                assert!(!bytes.is_empty());
+                assert_eq!(end.offset, cursor.offset + bytes.len() as u64);
+                cursor = end;
+            }
+            other => panic!("expected a synced insert during pinned read, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(0)
+    );
+    reader.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        get_rows(&reader, "SELECT count(*) FROM t")[0][0].as_int(),
+        Some(5)
+    );
 }
 
 /// What this test checks: Checkpoint transitions preserve DB/WAL/log ordering and watermark updates for the tested edge case.
@@ -14271,6 +14355,7 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
     );
     assert!(!conn.is_mvcc_bootstrap_connection());
 
+    let observer = db.connect().unwrap();
     let mut stmt = conn.prepare("PRAGMA journal_mode=mvcc").unwrap();
     let mut reached_bootstrap_window = false;
     for _ in 0..10_000 {
@@ -14297,6 +14382,10 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
         db.get_mv_store().is_some(),
         "store should be installed during bootstrap",
     );
+    assert!(matches!(
+        observer.with_mvcc_replication_snapshot(|_| Ok(())),
+        Err(crate::LimboError::Busy)
+    ));
 
     // Abandon the statement mid-bootstrap; dropping it drops the
     // `MvccBootstrapGuard` held in its `active_op_state`.
@@ -14310,6 +14399,10 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
         db.get_mv_store().is_none(),
         "abandonment guard must uninstall the un-bootstrapped store",
     );
+    assert!(matches!(
+        observer.with_mvcc_replication_snapshot(|_| Ok(())),
+        Err(crate::LimboError::InvalidArgument(_))
+    ));
 }
 
 /// `step_build_log_record` chunks the commit's write_set into batches of

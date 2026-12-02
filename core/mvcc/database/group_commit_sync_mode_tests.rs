@@ -1,10 +1,11 @@
 use crate::io::{File, FileId, FileSyncType};
+use crate::mvcc::replication::{MvccLogCursor, MvccLogRead};
 use crate::sync::atomic::{AtomicUsize, Ordering};
 use crate::{
-    Buffer, Clock, Completion, Database, MemoryIO, MonotonicInstant, OpenFlags, Result,
-    SqliteDialect, Statement, StepResult, SyncMode, WallClockInstant, IO,
+    Buffer, Clock, Completion, CompletionError, Connection, Database, MemoryIO, MonotonicInstant,
+    OpenFlags, Result, SqliteDialect, Statement, StepResult, SyncMode, WallClockInstant, IO,
 };
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
 #[test]
 fn full_waiter_is_synced_when_group_leader_uses_sync_off() {
@@ -17,6 +18,300 @@ fn full_waiter_is_synced_when_group_leader_uses_sync_off() {
         io.syncs.load(Ordering::Acquire) > before,
         "FULL waiter returned success with zero sync calls"
     );
+}
+
+#[test]
+fn mvcc_replication_waits_for_a_successful_full_sync() {
+    let path = "mvcc-replication-group-sync.db";
+    let (db, writer, io, cursor) = replication_fixture(path);
+    let reader = db.connect().unwrap();
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+    let (confirmed_end, confirmed_bytes) = exported(&reader, &cursor);
+    assert!(!confirmed_bytes.is_empty());
+    let log = io
+        .inner
+        .open_file(&format!("{path}-log"), OpenFlags::default(), false)
+        .unwrap();
+    let assert_confirmed_prefix = || {
+        let syncs = io.syncs.load(Ordering::Acquire);
+        let (end, bytes) = exported(&reader, &cursor);
+        assert_eq!(end, confirmed_end);
+        assert_eq!(bytes, confirmed_bytes);
+        let (end, bytes) = exported(&reader, &confirmed_end);
+        assert_eq!(end, confirmed_end);
+        assert!(bytes.is_empty());
+        assert_eq!(io.syncs.load(Ordering::Acquire), syncs);
+    };
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("INSERT INTO t VALUES (2)").unwrap();
+    let mut commit = writer.prepare("COMMIT").unwrap();
+    let (hold, held) = mpsc::channel();
+    *io.next_log_sync.lock().unwrap() = Some(LogSync::Hold(hold));
+    let (completion, sync_type) = (0..1000)
+        .find_map(|_| {
+            assert!(matches!(
+                commit.step().unwrap(),
+                StepResult::IO | StepResult::Yield
+            ));
+            held.try_recv().ok()
+        })
+        .expect("writer never submitted its log sync");
+    assert_eq!(sync_type, writer.get_pager().get_sync_type());
+    let pending_offset = log.size().unwrap();
+    assert!(pending_offset > confirmed_end.offset);
+    assert_confirmed_prefix();
+    completion.error(failed_log_sync());
+    assert!(commit.step().is_err());
+    drop(commit);
+    assert_confirmed_prefix();
+
+    *io.next_log_sync.lock().unwrap() = Some(LogSync::Fail);
+    assert!(writer.execute("INSERT INTO t VALUES (3)").is_err());
+    assert!(io.next_log_sync.lock().unwrap().is_none());
+    let failed_offset = log.size().unwrap();
+    assert!(failed_offset > pending_offset);
+    assert_confirmed_prefix();
+
+    writer.execute("INSERT INTO t VALUES (4)").unwrap();
+    let (end, suffix) = exported(&reader, &confirmed_end);
+    assert!(end.offset > failed_offset);
+    assert_eq!(suffix.len() as u64, end.offset - confirmed_end.offset);
+    let (whole_end, whole) = exported(&reader, &cursor);
+    assert_eq!(whole_end, end);
+    assert_eq!([confirmed_bytes, suffix].concat(), whole);
+}
+
+#[test]
+#[cfg(target_vendor = "apple")]
+fn mvcc_replication_requires_device_flush_for_new_apple_log_frames() {
+    let (db, writer, io, start) = replication_fixture("mvcc-replication-ordinary-fsync.db");
+    let reader = db.connect().unwrap();
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+    let (first, bytes) = exported(&reader, &start);
+    assert!(!bytes.is_empty());
+    writer.execute("PRAGMA fullfsync=0").unwrap();
+    writer.execute("INSERT INTO t VALUES (2)").unwrap();
+    let syncs = io.syncs.load(Ordering::Acquire);
+    let (unchanged, bytes) = exported(&reader, &first);
+    assert_eq!(unchanged, first);
+    assert!(bytes.is_empty());
+    assert_eq!(io.syncs.load(Ordering::Acquire), syncs);
+    writer.execute("PRAGMA fullfsync=1").unwrap();
+    writer.execute("INSERT INTO t VALUES (3)").unwrap();
+    let (end, suffix) = exported(&reader, &first);
+    assert!(end.offset > first.offset);
+    assert_eq!(suffix.len() as u64, end.offset - first.offset);
+}
+
+#[test]
+fn mvcc_replication_snapshot_requires_successful_log_sync() {
+    let (_db, reader, io, cursor) = replication_fixture("mvcc-replication-snapshot-sync.db");
+    *io.next_log_sync.lock().unwrap() = Some(LogSync::Fail);
+    assert!(reader
+        .with_mvcc_replication_snapshot(|_| -> Result<()> { panic!("published after failure") })
+        .is_err());
+    assert!(io.next_log_sync.lock().unwrap().is_none());
+    let (hold, held) = mpsc::channel();
+    *io.next_log_sync.lock().unwrap() = Some(LogSync::Hold(hold));
+    std::thread::scope(|scope| {
+        let export = scope.spawn(|| {
+            reader.with_mvcc_replication_snapshot(|_| -> Result<()> {
+                panic!("published before successful sync")
+            })
+        });
+        let (completion, sync_type) = held
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let replied_early = export.is_finished();
+        completion.error(failed_log_sync());
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(sync_type, FileSyncType::FullFsync);
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = sync_type;
+        assert!(!replied_early);
+        assert!(export.join().unwrap().is_err());
+    });
+
+    let recaptured = reader
+        .with_mvcc_replication_snapshot(|cursor| Ok(cursor.clone()))
+        .unwrap();
+    assert_eq!(recaptured, cursor);
+}
+
+#[test]
+fn mvcc_replication_ignores_unowned_tail_and_rejects_a_torn_owned_frame() {
+    let path = "mvcc-replication-torn-log.db";
+    let (_db, conn, io, cursor) = replication_fixture(path);
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let (end, expected) = exported(&conn, &cursor);
+    assert!(!expected.is_empty());
+    let file = io
+        .inner
+        .open_file(&format!("{path}-log"), OpenFlags::default(), false)
+        .unwrap();
+    let owned = file.size().unwrap();
+    assert_eq!(end.offset, owned);
+    io.inner
+        .wait_for_completion(
+            file.pwrite(
+                owned,
+                Arc::new(Buffer::new(vec![0xa5; 9])),
+                Completion::new_write(|_| {}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let (observed_end, observed) = exported(&conn, &cursor);
+    assert_eq!(observed_end, end);
+    assert_eq!(observed, expected);
+    let (same, remaining) = exported(&conn, &end);
+    assert_eq!(same, end);
+    assert!(remaining.is_empty());
+
+    io.inner
+        .wait_for_completion(
+            file.truncate(owned - 1, Completion::new_trunc(|_| {}))
+                .unwrap(),
+        )
+        .unwrap();
+    match conn.read_mvcc_replication_log(&cursor, 4096) {
+        Err(_) | Ok(MvccLogRead::SnapshotRequired) => {}
+        Ok(_) => panic!("torn owned frame accepted without requiring recovery"),
+    }
+}
+
+#[test]
+fn mvcc_replication_resumes_unbroken_frames_under_a_byte_limit() {
+    let (_db, conn, _, start) = replication_fixture("mvcc-replication-resume.db");
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let (first_end, first_bytes) = exported(&conn, &start);
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    conn.execute("INSERT INTO t VALUES (3)").unwrap();
+    let (end, whole) = exported(&conn, &start);
+
+    match conn
+        .read_mvcc_replication_log(&start, first_bytes.len() - 1)
+        .unwrap()
+    {
+        MvccLogRead::LimitExceeded { required_bytes } => {
+            assert_eq!(required_bytes, first_bytes.len() as u64)
+        }
+        _ => panic!("expected the size of the first complete frame"),
+    }
+    match conn
+        .read_mvcc_replication_log(&start, first_bytes.len())
+        .unwrap()
+    {
+        MvccLogRead::Batch { end, bytes } => {
+            assert_eq!(end, first_end);
+            assert_eq!(bytes, first_bytes);
+        }
+        _ => panic!("first frame did not fit its exact byte size"),
+    }
+    let (resumed_end, suffix) = exported(&conn, &first_end);
+    assert_eq!(resumed_end, end);
+    assert_eq!([first_bytes, suffix].concat(), whole);
+}
+
+#[test]
+fn mvcc_replication_excludes_journal_mode_changes_through_header_io_and_reset() {
+    interrupted_journal_mode("mvcc-replication-change-mode.db", false);
+}
+
+#[test]
+fn mvcc_replication_aborts_failed_journal_mode_changes_without_leaking_the_lock() {
+    interrupted_journal_mode("mvcc-replication-failed-mode.db", true);
+}
+
+fn interrupted_journal_mode(path: &str, fail_io: bool) {
+    let (db, writer, io, cursor) = replication_fixture(path);
+    let reader = db.connect().unwrap();
+    let (sender, held) = mpsc::channel();
+    *io.hold_wal_header.lock().unwrap() = Some(sender);
+    let mut change = writer.prepare("PRAGMA journal_mode=wal").unwrap();
+    let (completion, written) = (0..1000)
+        .find_map(|_| {
+            assert!(matches!(
+                change.step().unwrap(),
+                StepResult::IO | StepResult::Yield
+            ));
+            held.try_recv().ok()
+        })
+        .expect("journal mode did not submit the main WAL header");
+    let while_changing = reader.with_mvcc_replication_snapshot(|_| Ok(()));
+    let read = reader.read_mvcc_replication_log(&cursor, 4096);
+    if fail_io {
+        completion.error(CompletionError::IOError(
+            std::io::ErrorKind::Other,
+            "journal header write failed",
+        ));
+        assert!(change.step().is_err());
+    } else {
+        completion.complete(written);
+        change.reset().unwrap();
+    }
+    assert!(matches!(while_changing, Err(crate::LimboError::Busy)));
+    assert!(matches!(read, Err(crate::LimboError::Busy)));
+    assert!(matches!(
+        reader.with_mvcc_replication_snapshot(|_| Ok(())),
+        Err(crate::LimboError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        reader.read_mvcc_replication_log(&cursor, 4096),
+        Err(crate::LimboError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn mvcc_replication_snapshot_allows_journal_queries_and_releases_after_error() {
+    let (db, reader, _, _) = replication_fixture("mvcc-replication-pinned-journal.db");
+    let writer = db.connect().unwrap();
+    let aborted: Result<()> = reader.with_mvcc_replication_snapshot(|_| {
+        writer.execute("PRAGMA journal_mode")?;
+        writer.execute("PRAGMA journal_mode=mvcc")?;
+        assert!(matches!(
+            writer.execute("PRAGMA journal_mode=wal"),
+            Err(crate::LimboError::Busy)
+        ));
+        Err(crate::LimboError::Interrupt)
+    });
+    assert!(matches!(aborted, Err(crate::LimboError::Interrupt)));
+    writer.execute("PRAGMA journal_mode=wal").unwrap();
+    assert!(reader.with_mvcc_replication_snapshot(|_| Ok(())).is_err());
+}
+
+fn replication_fixture(
+    path: &str,
+) -> (
+    Arc<Database>,
+    Arc<Connection>,
+    Arc<SyncCountingIo>,
+    MvccLogCursor,
+) {
+    let io = Arc::new(SyncCountingIo::default());
+    let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db.connect().unwrap();
+    conn.set_sync_mode(SyncMode::Full);
+    conn.execute("PRAGMA fullfsync=1").unwrap();
+    conn.execute("PRAGMA journal_mode=mvcc").unwrap();
+    conn.execute("PRAGMA mvcc_checkpoint_threshold=-1").unwrap();
+    conn.execute("CREATE TABLE t(pk INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let cursor = conn
+        .with_mvcc_replication_snapshot(|cursor| Ok(cursor.clone()))
+        .unwrap();
+    (db, conn, io, cursor)
+}
+
+fn exported(conn: &Connection, after: &MvccLogCursor) -> (MvccLogCursor, Vec<u8>) {
+    match conn.read_mvcc_replication_log(after, 4096).unwrap() {
+        MvccLogRead::Batch { end, bytes } => (end, bytes),
+        MvccLogRead::SnapshotRequired => panic!("unexpected log generation change"),
+        MvccLogRead::LimitExceeded { required_bytes } => {
+            panic!("unexpected frame size {required_bytes}")
+        }
+    }
 }
 
 fn prepare_group_commit(
@@ -70,6 +365,8 @@ fn step_until_done(stmt: &mut Statement) {
 struct SyncCountingIo {
     inner: MemoryIO,
     syncs: Arc<AtomicUsize>,
+    next_log_sync: Arc<Mutex<Option<LogSync>>>,
+    hold_wal_header: Arc<Mutex<Option<mpsc::Sender<(Completion, i32)>>>>,
 }
 
 impl Clock for SyncCountingIo {
@@ -86,6 +383,8 @@ impl IO for SyncCountingIo {
         Ok(Arc::new(SyncCountingFile {
             inner: self.inner.open_file(path, flags, direct)?,
             syncs: self.syncs.clone(),
+            next_log_sync: path.ends_with("-log").then(|| self.next_log_sync.clone()),
+            hold_wal_header: path.ends_with(".db").then(|| self.hold_wal_header.clone()),
         }))
     }
     fn remove_file(&self, path: &str) -> Result<()> {
@@ -96,9 +395,16 @@ impl IO for SyncCountingIo {
     }
 }
 
+enum LogSync {
+    Fail,
+    Hold(mpsc::Sender<(Completion, FileSyncType)>),
+}
+
 struct SyncCountingFile {
     inner: Arc<dyn File>,
     syncs: Arc<AtomicUsize>,
+    next_log_sync: Option<Arc<Mutex<Option<LogSync>>>>,
+    hold_wal_header: Option<Arc<Mutex<Option<mpsc::Sender<(Completion, i32)>>>>>,
 }
 
 impl File for SyncCountingFile {
@@ -112,10 +418,37 @@ impl File for SyncCountingFile {
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+        if pos == 0 && buffer.as_slice().get(18..20) == Some(&[2, 2]) {
+            if let Some(sender) = self
+                .hold_wal_header
+                .as_ref()
+                .and_then(|s| s.lock().unwrap().take())
+            {
+                let len = buffer.len() as i32;
+                let _ = self
+                    .inner
+                    .pwrite(pos, buffer, Completion::new_write(|_| {}))?;
+                sender.send((c.clone(), len)).unwrap();
+                return Ok(c);
+            }
+        }
         self.inner.pwrite(pos, buffer, c)
     }
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
         self.syncs.fetch_add(1, Ordering::AcqRel);
+        if let Some(action) = self
+            .next_log_sync
+            .as_ref()
+            .and_then(|s| s.lock().unwrap().take())
+        {
+            match action {
+                LogSync::Fail => return Err(failed_log_sync().into()),
+                LogSync::Hold(sender) => {
+                    sender.send((c.clone(), sync_type)).unwrap();
+                    return Ok(c);
+                }
+            }
+        }
         self.inner.sync(c, sync_type)
     }
     fn size(&self) -> Result<u64> {
@@ -124,4 +457,8 @@ impl File for SyncCountingFile {
     fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
         self.inner.truncate(len, c)
     }
+}
+
+fn failed_log_sync() -> CompletionError {
+    CompletionError::IOError(std::io::ErrorKind::Other, "test logical log sync failure")
 }

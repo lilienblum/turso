@@ -18870,6 +18870,7 @@ pub struct OpJournalModeState {
     /// successful bootstrap. If the statement is reset/dropped while parked at a
     /// bootstrap yield, dropping this guard restores in-memory state.
     pub bootstrap_guard: Option<MvccBootstrapGuard>,
+    journal_transition: Option<crate::database::JournalModeTransition>,
 }
 
 impl OpJournalModeState {
@@ -18967,6 +18968,17 @@ fn op_journal_mode_inner(
     loop {
         match state.active_op_state.journal_mode().sub_state {
             OpJournalModeSubState::Start => {
+                let mode_pin = if *db == crate::MAIN_DB_ID
+                    && state
+                        .active_op_state
+                        .journal_mode()
+                        .journal_transition
+                        .is_none()
+                {
+                    Some(program.connection.db.pin_journal_mode()?)
+                } else {
+                    None
+                };
                 // Read header to get current mode
                 let mv_store = program.connection.mv_store_for_db(*db);
                 let header_result = with_header(pager, mv_store.as_ref(), program, *db, |header| {
@@ -19015,6 +19027,13 @@ fn op_journal_mode_inner(
                     state.registers[*dest].set_text(Text::new(ret))?;
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
+                }
+
+                if mode_pin.is_some() {
+                    drop(mode_pin);
+                    state.active_op_state.journal_mode().journal_transition =
+                        Some(program.connection.db.begin_journal_mode_transition()?);
+                    continue;
                 }
 
                 // SQLite refuses this too. Switching to MVCC inside the user's
@@ -19150,6 +19169,13 @@ fn op_journal_mode_inner(
                 );
 
                 // Update the header version
+                state
+                    .active_op_state
+                    .journal_mode()
+                    .journal_transition
+                    .as_ref()
+                    .unwrap()
+                    .begin_header_write();
                 {
                     let header = header_ref.borrow_mut();
                     header.read_version = raw_version;
@@ -19218,6 +19244,13 @@ fn op_journal_mode_inner(
                 if matches!(new_mode, journal_mode::JournalMode::Wal) {
                     program.connection.db.mv_store.store(None);
                 }
+                state
+                    .active_op_state
+                    .journal_mode()
+                    .journal_transition
+                    .as_ref()
+                    .unwrap()
+                    .finish();
 
                 // Return result
                 let ret: &'static str = new_mode.into();
@@ -19253,6 +19286,13 @@ fn op_journal_mode_inner(
                 {
                     guard.complete();
                 }
+                state
+                    .active_op_state
+                    .journal_mode()
+                    .journal_transition
+                    .as_ref()
+                    .unwrap()
+                    .finish();
 
                 let ret: &'static str = journal_mode::JournalMode::Mvcc.into();
                 state.registers[*dest].set_text(Text::new(ret))?;

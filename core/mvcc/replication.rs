@@ -1,0 +1,333 @@
+//! Physical replication of a checkpoint and its subsequent native MVCC log.
+//!
+//! A cursor belongs to one trusted source and the exact checkpoint image copied
+//! at that source. Store the image digest and cursor together. The native CRC
+//! detects accidental divergence; authenticate the transport and snapshot manifest
+//! separately. Never resume against a writable clone of the source. A custom
+//! VFS must implement durable file sync. The source process must own the files
+//! exclusively. Finish capture before using raw WAL injection, external restore
+//! or another operation that can rewrite them outside the MVCC transaction gate.
+
+use super::persistent_storage::logical_log::{
+    derive_initial_crc, frame_trailer, LogHeader, LOG_HDR_SIZE, TX_EXT_HEADER_SIZE,
+};
+use crate::error::CompletionError;
+use crate::io::FileSyncType;
+use crate::sync::Arc;
+use crate::{Buffer, Completion, Connection, File, LimboError, MvStore, Result, SyncMode, IO};
+
+/// A complete native frame boundary, including its generation and checksum chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MvccLogCursor {
+    /// Persistent MVCC timestamp included in the checkpoint database. Startup can
+    /// finish an interrupted checkpoint while preserving an old log header.
+    pub checkpoint_txid: u64,
+    pub header: [u8; LOG_HDR_SIZE],
+    pub offset: u64,
+    pub crc32c: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MvccLogRead {
+    /// Concatenate these native bytes at the supplied cursor's offset. An empty
+    /// batch means the cursor was already at the durable tip.
+    Batch { end: MvccLogCursor, bytes: Vec<u8> },
+    /// The source has rotated its log, or no longer has this predecessor.
+    SnapshotRequired,
+    /// Increase the byte budget to fit the first indivisible transaction.
+    LimitExceeded { required_bytes: u64 },
+}
+
+struct ReplicationGate<'a>(&'a MvStore);
+
+impl<'a> ReplicationGate<'a> {
+    fn exclusive(store: &'a MvStore) -> Result<Self> {
+        store.try_begin_vacuum_gate()?;
+        Ok(Self(store))
+    }
+
+    fn shared(store: &'a MvStore) -> Result<Self> {
+        store.try_begin_replication_read()?;
+        Ok(Self(store))
+    }
+}
+
+impl Drop for ReplicationGate<'_> {
+    fn drop(&mut self) {
+        self.0.release_vacuum_gate();
+    }
+}
+
+impl Connection {
+    fn mvcc_replication_store(&self) -> Result<Arc<MvStore>> {
+        if self.is_closed()
+            || self.is_readonly(crate::MAIN_DB_ID)
+            || self.is_query_only()
+            || self.db.is_in_memory_db()
+            || self.experimental_mvcc_passive_checkpoint_enabled()
+            || self.experimental_multiprocess_wal_enabled()
+            || self.get_sync_mode() != SyncMode::Full
+        {
+            return Err(LimboError::InvalidArgument(
+                "MVCC replication requires a writable file-backed database, FULL synchronous mode, and exclusive-process blocking checkpoints".into(),
+            ));
+        }
+        self.mv_store().as_ref().cloned().ok_or_else(|| {
+            LimboError::InvalidArgument("MVCC replication requires MVCC journaling".into())
+        })
+    }
+
+    /// Copy the current checkpoint while new transactions and checkpoints are excluded.
+    ///
+    /// First complete a blocking TRUNCATE checkpoint. Busy means a transaction
+    /// raced the capture or a checkpoint is still necessary. The callback must
+    /// copy/clone the main file before returning, retain `cursor.header` as the
+    /// exact initial log, and publish both atomically on the receiver. Keep it
+    /// short and do not reenter SQL. Callback errors release the gate.
+    pub fn with_mvcc_replication_snapshot<T>(
+        &self,
+        capture: impl FnOnce(&MvccLogCursor) -> Result<T>,
+    ) -> Result<T> {
+        let _mode = self.db.pin_journal_mode()?;
+        let store = self.mvcc_replication_store()?;
+        let _gate = ReplicationGate::exclusive(&store)?;
+        let pager = self.get_pager();
+        let file = store.get_logical_log_file();
+        let physical = file.size()?;
+        let owned = store.logical_log_offset();
+        // A connection-local WAL position can be stale on a separate capture connection.
+        let wal = pager.wal.as_ref().ok_or_else(|| {
+            LimboError::InvalidArgument("MVCC replication requires WAL backing".into())
+        })?;
+        if wal.get_max_frame_in_wal() != 0
+            || owned > LOG_HDR_SIZE as u64
+            || physical > LOG_HDR_SIZE as u64
+        {
+            return Err(LimboError::Busy);
+        }
+        // Native recovery requires the checkpoint metadata row whenever a log
+        // header exists, even if the log contains no transaction frames.
+        if store.replication_checkpoint_txid() == 0 || pager.db_file.size()? == 0 {
+            return Err(LimboError::InvalidArgument(
+                "checkpoint an initialized MVCC database before capturing it".into(),
+            ));
+        }
+        pager.io.wait_for_completion(
+            pager
+                .db_file
+                .sync(Completion::new_sync(|_| {}), FileSyncType::FullFsync)?,
+        )?;
+        if physical == 0 && owned == 0 {
+            // A successful TRUNCATE checkpoint leaves no persistent generation.
+            // Allocate it through the writer so its next frame uses the same salt.
+            pager
+                .io
+                .wait_for_completion(store.reset_logical_log_after_external_restore()?)?;
+        } else if physical != LOG_HDR_SIZE as u64 {
+            return Err(LimboError::Corrupt(
+                "incomplete MVCC checkpoint log header".into(),
+            ));
+        }
+        pager
+            .io
+            .wait_for_completion(store.sync_replication_log()?)?;
+        let (header, decoded) = read_header(&pager.io, file.as_ref())?;
+        let cursor = MvccLogCursor {
+            checkpoint_txid: store.replication_checkpoint_txid(),
+            header,
+            offset: LOG_HDR_SIZE as u64,
+            crc32c: derive_initial_crc(decoded.salt),
+        };
+        if store
+            .confirmed_replication_cursor()
+            .is_some_and(|tip| tip != cursor)
+        {
+            return Err(LimboError::Corrupt(
+                "checkpoint log header differs from the synced writer generation".into(),
+            ));
+        }
+        capture(&cursor)
+    }
+
+    /// Read the longest prefix of complete, checksum-verified transactions that
+    /// fits the budget. With native encryption the payloads remain ciphertext.
+    /// Uses the engine-owned, synced append boundary, excluding any unowned suffix.
+    /// On Apple, configure every writer with `PRAGMA fullfsync=1`. Ordinary
+    /// fsync does not advance a previously confirmed stream frontier there.
+    pub fn read_mvcc_replication_log(
+        &self,
+        after: &MvccLogCursor,
+        max_bytes: usize,
+    ) -> Result<MvccLogRead> {
+        let _mode = self.db.pin_journal_mode()?;
+        let store = self.mvcc_replication_store()?;
+        let pager = self.get_pager();
+        let file = store.get_logical_log_file();
+        {
+            // SQL transactions also hold this gate in shared mode. A blocking
+            // checkpoint cannot repurpose bytes while we read a confirmed prefix.
+            let _gate = ReplicationGate::shared(&store)?;
+            if after.checkpoint_txid != store.replication_checkpoint_txid() {
+                return Ok(MvccLogRead::SnapshotRequired);
+            }
+            if let Some(tip) = store.confirmed_replication_cursor() {
+                if tip.header != after.header {
+                    return Ok(MvccLogRead::SnapshotRequired);
+                }
+                return read_prefix(
+                    &store,
+                    &pager.io,
+                    file.as_ref(),
+                    after,
+                    max_bytes,
+                    tip.offset,
+                    Some(&tip),
+                );
+            }
+        }
+        // On reopen the recovered native offset is a visibility boundary. It
+        // becomes an exportable boundary only after a successful independent
+        // fsync while no transaction can stage or overwrite another frame.
+        let _gate = ReplicationGate::exclusive(&store)?;
+        if after.checkpoint_txid != store.replication_checkpoint_txid() {
+            return Ok(MvccLogRead::SnapshotRequired);
+        }
+        pager
+            .io
+            .wait_for_completion(store.sync_replication_log()?)?;
+        let confirmed = store.confirmed_replication_cursor();
+        if confirmed
+            .as_ref()
+            .is_some_and(|tip| tip.header != after.header)
+        {
+            return Ok(MvccLogRead::SnapshotRequired);
+        }
+        let owned = confirmed.as_ref().map_or_else(
+            || store.logical_log_offset().max(LOG_HDR_SIZE as u64),
+            |tip| tip.offset,
+        );
+        read_prefix(
+            &store,
+            &pager.io,
+            file.as_ref(),
+            after,
+            max_bytes,
+            owned,
+            confirmed.as_ref(),
+        )
+    }
+}
+
+fn read_prefix(
+    store: &MvStore,
+    io: &Arc<dyn IO>,
+    file: &dyn File,
+    after: &MvccLogCursor,
+    max_bytes: usize,
+    owned: u64,
+    confirmed: Option<&MvccLogCursor>,
+) -> Result<MvccLogRead> {
+    let physical = file.size()?;
+    if physical == 0 || after.offset < LOG_HDR_SIZE as u64 || after.offset > owned {
+        return Ok(MvccLogRead::SnapshotRequired);
+    }
+    if physical < owned {
+        return Err(LimboError::Corrupt(
+            "MVCC log shorter than the published append boundary".into(),
+        ));
+    }
+    let (header_bytes, header) = read_header(io, file)?;
+    if after.header != header_bytes {
+        return Ok(MvccLogRead::SnapshotRequired);
+    }
+    if after.offset == LOG_HDR_SIZE as u64 {
+        if after.crc32c != derive_initial_crc(header.salt) {
+            return Ok(MvccLogRead::SnapshotRequired);
+        }
+    } else {
+        let trailer = frame_trailer(after.crc32c);
+        if read_range(io, file, after.offset - trailer.len() as u64, trailer.len())? != trailer {
+            return Ok(MvccLogRead::SnapshotRequired);
+        }
+    }
+    let available = owned - after.offset;
+    let read_len = available.min(max_bytes.saturating_add(TX_EXT_HEADER_SIZE) as u64) as usize;
+    let mut bytes = read_range(io, file, after.offset, read_len)?;
+    let cipher = store.replication_cipher();
+    let mut end = after.clone();
+    let mut accepted = 0;
+    while end.offset < owned {
+        let size = header.stored_frame_size(&bytes[accepted..], cipher.as_ref())?;
+        if size as u64 > owned - end.offset {
+            return Err(LimboError::Corrupt(
+                "torn frame within the published MVCC log".into(),
+            ));
+        }
+        if size > max_bytes - accepted {
+            if accepted == 0 {
+                return Ok(MvccLogRead::LimitExceeded {
+                    required_bytes: size as u64,
+                });
+            }
+            break;
+        }
+        let frame = &bytes[accepted..accepted + size];
+        let split = size - 8;
+        let crc = crc32c::crc32c_append(end.crc32c, &frame[..split]);
+        if frame[split..] != frame_trailer(crc) {
+            return Err(LimboError::Corrupt(
+                "MVCC replication frame checksum or end marker mismatch".into(),
+            ));
+        }
+        end.offset += size as u64;
+        end.crc32c = crc;
+        accepted += size;
+    }
+    bytes.truncate(accepted);
+    if let Some(tip) = confirmed {
+        if end.offset == tip.offset && end.crc32c != tip.crc32c {
+            return Err(LimboError::Corrupt(
+                "MVCC log does not match its synced checksum".into(),
+            ));
+        }
+        // Portable logging may upgrade a header in place concurrently with
+        // appends. Never return a mixed generation to the receiver.
+        if read_header(io, file)?.0 != header_bytes {
+            return Ok(MvccLogRead::SnapshotRequired);
+        }
+    }
+    Ok(MvccLogRead::Batch { end, bytes })
+}
+
+fn read_header(io: &Arc<dyn IO>, file: &dyn File) -> Result<([u8; LOG_HDR_SIZE], LogHeader)> {
+    let bytes = read_range(io, file, 0, LOG_HDR_SIZE)?;
+    let header = LogHeader::decode(&bytes)?;
+    Ok((
+        bytes
+            .try_into()
+            .expect("read_range returns the requested length"),
+        header,
+    ))
+}
+
+fn read_range(io: &Arc<dyn IO>, file: &dyn File, mut offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| {
+        LimboError::InvalidArgument("replication read budget exceeds available memory".into())
+    })?;
+    while bytes.len() < len {
+        let chunk = (len - bytes.len()).min(1024 * 1024);
+        let buffer = Arc::new(Buffer::new_temporary(chunk));
+        let completion = Completion::new_read(buffer.clone(), move |result| match result {
+            Ok((_, actual)) if actual as usize != chunk => Some(CompletionError::IOError(
+                std::io::ErrorKind::UnexpectedEof,
+                "MVCC replication read",
+            )),
+            _ => None,
+        });
+        io.wait_for_completion(file.pread(offset, completion)?)?;
+        bytes.extend_from_slice(buffer.as_slice());
+        offset += chunk as u64;
+    }
+    Ok(bytes)
+}

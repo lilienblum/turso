@@ -492,7 +492,7 @@ impl LogHeader {
         buf
     }
 
-    fn decode(buf: &[u8]) -> Result<Self> {
+    pub(in crate::mvcc) fn decode(buf: &[u8]) -> Result<Self> {
         if buf.len() < LOG_HDR_SIZE {
             return Err(LimboError::Corrupt(
                 "Logical log header too small".to_string(),
@@ -573,7 +573,7 @@ impl LogHeader {
 
 /// Derives the initial CRC seed from the header salt.
 /// The salt is mixed into a 32-bit CRC state that seeds the first frame's checksum.
-fn derive_initial_crc(salt: u64) -> u32 {
+pub(in crate::mvcc) fn derive_initial_crc(salt: u64) -> u32 {
     crc32c::crc32c(&salt.to_le_bytes())
 }
 
@@ -599,6 +599,9 @@ pub struct LogicalLog {
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
     encrypted_payload_chunk_size: usize,
     max_appended_commit_ts: u64,
+    // Allocated only when a replication consumer first asks for this generation.
+    // Outstanding sync completions hold their own reference across log rotation.
+    confirmed_prefix: Option<Arc<RwLock<Option<(u64, u32)>>>>,
 }
 
 #[cfg(feature = "aristo-instr")]
@@ -630,6 +633,7 @@ impl LogicalLog {
             encryption_ctx,
             encrypted_payload_chunk_size,
             max_appended_commit_ts: 0,
+            confirmed_prefix: None,
         }
     }
 
@@ -652,6 +656,7 @@ impl LogicalLog {
     }
 
     pub(crate) fn set_header(&mut self, header: LogHeader) {
+        self.confirmed_prefix = None;
         self.discard_pending_header_upgrade();
         self.running_crc = derive_initial_crc(header.salt);
         self.header = Some(header);
@@ -733,6 +738,7 @@ impl LogicalLog {
                             .to_string(),
                     ));
                 }
+                self.confirmed_prefix = None;
                 header.version = LOG_VERSION;
             }
         }
@@ -923,6 +929,7 @@ impl LogicalLog {
                 return Ok(Some(c));
             }
             if c.succeeded() {
+                self.confirmed_prefix = None;
                 self.header = Some(header);
                 return Ok(None);
             }
@@ -980,12 +987,53 @@ impl LogicalLog {
         self.pending_running_crc = None;
     }
 
+    pub(super) fn restore_recovered_prefix(&mut self, offset: u64, crc: u32) {
+        self.confirmed_prefix = None;
+        self.offset = offset;
+        self.running_crc = crc;
+    }
+
+    pub(super) fn confirmed_replication_cursor(
+        &mut self,
+        checkpoint_txid: u64,
+    ) -> Option<crate::mvcc::replication::MvccLogCursor> {
+        let prefix = self
+            .confirmed_prefix
+            .get_or_insert_with(|| Arc::new(RwLock::new(None)));
+        let (offset, crc32c) = (*prefix.read())?;
+        Some(crate::mvcc::replication::MvccLogCursor {
+            checkpoint_txid,
+            header: self.header.as_ref()?.encode(),
+            offset,
+            crc32c,
+        })
+    }
+
     pub fn sync(&mut self, sync_type: FileSyncType) -> Result<Completion> {
-        let completion = Completion::new_sync(move |_| {
+        // Capture the owned boundary at submission. Later writes may finish before
+        // this completion, and an old completion may arrive after a checkpoint.
+        let prefix = self
+            .confirmed_prefix
+            .as_ref()
+            .filter(|_| {
+                self.header.is_some()
+                    && (!cfg!(target_vendor = "apple") || sync_type == FileSyncType::FullFsync)
+            })
+            .cloned();
+        let offset = self.offset.max(LOG_HDR_SIZE as u64);
+        let crc = self.running_crc;
+        let completion = Completion::new_sync(move |result| {
+            if let Some(prefix) = &prefix {
+                if result.is_ok() {
+                    let mut confirmed = prefix.write();
+                    if confirmed.is_none_or(|(previous, _)| previous < offset) {
+                        *confirmed = Some((offset, crc));
+                    }
+                }
+            }
             tracing::debug!("logical_log_sync finish");
         });
-        let c = self.file.sync(completion, sync_type)?;
-        Ok(c)
+        self.file.sync(completion, sync_type)
     }
 
     fn current_or_new_header(&self) -> Result<LogHeader> {
@@ -1051,6 +1099,7 @@ impl LogicalLog {
         // against the new CRC chain.
         self.pending_header_upgrade = None;
         let mut header = self.current_or_new_header()?;
+        self.confirmed_prefix = None;
         header.salt = self.io.generate_random_number() as u64;
         self.running_crc = derive_initial_crc(header.salt);
         self.pending_running_crc = None;
@@ -1097,6 +1146,7 @@ impl LogicalLog {
         // against this new CRC chain.
         self.discard_pending_header_upgrade();
         let mut header = self.current_or_new_header()?;
+        self.confirmed_prefix = None;
         header.salt = self.io.generate_random_number() as u64;
         self.running_crc = derive_initial_crc(header.salt);
         self.pending_running_crc = None;
@@ -1597,6 +1647,83 @@ struct FrameHeader {
     frame_flags: u32,
     /// Chained CRC seeded from `self.running_crc` and folded over the header bytes.
     running_crc: u32,
+}
+
+impl FrameHeader {
+    fn size(prefix: &[u8], version: u8) -> Option<usize> {
+        match u32::from_le_bytes(prefix.get(..4)?.try_into().ok()?) {
+            FRAME_MAGIC => Some(TX_HEADER_SIZE),
+            EXT_FRAME_MAGIC if version == LOG_VERSION => Some(TX_EXT_HEADER_SIZE),
+            _ => None,
+        }
+    }
+
+    fn decode(bytes: &[u8], previous_crc: u32) -> Option<Self> {
+        let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let u64_at = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let (extension_size, extension_record_count, frame_flags) = match bytes.len() {
+            TX_HEADER_SIZE => (0, 0, 0),
+            TX_EXT_HEADER_SIZE => {
+                let size = usize::try_from(u64_at(24)).ok()?;
+                let count = u32_at(32);
+                let flags = u32_at(36);
+                if flags & !TX_FRAME_FLAG_HAS_EXTENSION_BLOCK != 0
+                    || (size == 0 && count != 0)
+                    || (size > 0 && flags & TX_FRAME_FLAG_HAS_EXTENSION_BLOCK == 0)
+                {
+                    return None;
+                }
+                (size, count, flags)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            payload_size: usize::try_from(u64_at(4)).ok()?,
+            op_count: u32_at(12),
+            commit_ts: u64_at(16),
+            extension_size,
+            extension_record_count,
+            frame_flags,
+            running_crc: crc32c::crc32c_append(previous_crc, bytes),
+        })
+    }
+}
+
+impl LogHeader {
+    /// Size in the source file, including all ciphertext tags, nonces and trailer.
+    pub(in crate::mvcc) fn stored_frame_size(
+        &self,
+        prefix: &[u8],
+        cipher: Option<&EncryptionContext>,
+    ) -> Result<usize> {
+        let invalid = || LimboError::Corrupt("invalid MVCC replication frame header".into());
+        let size = FrameHeader::size(prefix, self.version).ok_or_else(invalid)?;
+        let frame =
+            FrameHeader::decode(prefix.get(..size).ok_or_else(invalid)?, 0).ok_or_else(invalid)?;
+        let body = frame
+            .payload_size
+            .checked_add(frame.extension_size)
+            .ok_or_else(invalid)?;
+        let stored_body = match cipher {
+            Some(cipher) => encrypted_payload_blob_size(
+                body,
+                ENCRYPTED_PAYLOAD_CHUNK_SIZE,
+                cipher.tag_size(),
+                cipher.nonce_size(),
+            )?,
+            None => body,
+        };
+        size.checked_add(stored_body)
+            .and_then(|n| n.checked_add(TX_TRAILER_SIZE))
+            .ok_or_else(invalid)
+    }
+}
+
+pub(in crate::mvcc) fn frame_trailer(crc: u32) -> [u8; TX_TRAILER_SIZE] {
+    let mut trailer = [0; TX_TRAILER_SIZE];
+    trailer[..4].copy_from_slice(&crc.to_le_bytes());
+    trailer[4..].copy_from_slice(&END_MAGIC.to_le_bytes());
+    trailer
 }
 
 /// Outcome of parsing the transaction header (a re-entrant atomic unit).
@@ -2796,121 +2923,23 @@ impl StreamingLogicalLogReader {
             None => return Ok(IOResult::Done(HeaderParseOutcome::Eof)),
         };
 
-        let frame_magic = u32::from_le_bytes([
-            header_bytes[0],
-            header_bytes[1],
-            header_bytes[2],
-            header_bytes[3],
-        ]);
-        let is_v2 = self
-            .header
-            .as_ref()
-            .is_some_and(|header| header.version == LOG_VERSION_V2);
-        let has_extension_header = !is_v2 && frame_magic == EXT_FRAME_MAGIC;
-        if frame_magic != FRAME_MAGIC && !has_extension_header {
+        let version = self.header.as_ref().map_or(LOG_VERSION, |h| h.version);
+        let Some(header_len) = FrameHeader::size(&header_bytes, version) else {
             return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-        }
-        if is_v2 && frame_magic != FRAME_MAGIC {
-            return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-        }
-        if has_extension_header {
-            let Some(extension_header) =
-                return_if_io!(self.try_consume_bytes(TX_EXT_HEADER_SIZE - TX_HEADER_SIZE))
+        };
+        if header_len > TX_HEADER_SIZE {
+            let Some(extra) = return_if_io!(self.try_consume_bytes(header_len - TX_HEADER_SIZE))
             else {
                 return Ok(IOResult::Done(HeaderParseOutcome::Eof));
             };
-            header_bytes.extend_from_slice(&extension_header);
+            header_bytes.extend_from_slice(&extra);
         }
-        let payload_size_u64 = u64::from_le_bytes([
-            header_bytes[4],
-            header_bytes[5],
-            header_bytes[6],
-            header_bytes[7],
-            header_bytes[8],
-            header_bytes[9],
-            header_bytes[10],
-            header_bytes[11],
-        ]);
-        let op_count = u32::from_le_bytes([
-            header_bytes[12],
-            header_bytes[13],
-            header_bytes[14],
-            header_bytes[15],
-        ]);
-        let commit_ts = u64::from_le_bytes([
-            header_bytes[16],
-            header_bytes[17],
-            header_bytes[18],
-            header_bytes[19],
-            header_bytes[20],
-            header_bytes[21],
-            header_bytes[22],
-            header_bytes[23],
-        ]);
-        let (extension_size, extension_record_count, frame_flags) = if has_extension_header {
-            let extension_size_u64 = u64::from_le_bytes([
-                header_bytes[24],
-                header_bytes[25],
-                header_bytes[26],
-                header_bytes[27],
-                header_bytes[28],
-                header_bytes[29],
-                header_bytes[30],
-                header_bytes[31],
-            ]);
-            let extension_size = match usize::try_from(extension_size_u64) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!("extension_size overflows usize: {e}");
-                    return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-                }
-            };
-            let extension_record_count = u32::from_le_bytes([
-                header_bytes[32],
-                header_bytes[33],
-                header_bytes[34],
-                header_bytes[35],
-            ]);
-            let frame_flags = u32::from_le_bytes([
-                header_bytes[36],
-                header_bytes[37],
-                header_bytes[38],
-                header_bytes[39],
-            ]);
-            if frame_flags & !TX_FRAME_FLAG_HAS_EXTENSION_BLOCK != 0 {
-                return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-            }
-            if extension_size == 0 && extension_record_count != 0 {
-                return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-            }
-            if extension_size > 0 && frame_flags & TX_FRAME_FLAG_HAS_EXTENSION_BLOCK == 0 {
-                return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-            }
-            (extension_size, extension_record_count, frame_flags)
-        } else {
-            (0, 0, 0)
-        };
-
-        let payload_size = match usize::try_from(payload_size_u64) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("payload_size overflows usize: {e}");
-                return Ok(IOResult::Done(HeaderParseOutcome::Invalid));
-            }
-        };
-
-        // Chained CRC: seed from running_crc (derived from salt, or previous frame's CRC).
-        let running_crc = crc32c::crc32c_append(self.running_crc, &header_bytes);
-
-        Ok(IOResult::Done(HeaderParseOutcome::Ok(FrameHeader {
-            payload_size,
-            op_count,
-            commit_ts,
-            extension_size,
-            extension_record_count,
-            frame_flags,
-            running_crc,
-        })))
+        Ok(IOResult::Done(
+            match FrameHeader::decode(&header_bytes, self.running_crc) {
+                Some(header) => HeaderParseOutcome::Ok(header),
+                None => HeaderParseOutcome::Invalid,
+            },
+        ))
     }
 
     /// Parse the payload phase, dispatching on encryption. The unencrypted path

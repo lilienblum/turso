@@ -1190,6 +1190,35 @@ impl TursoConnection {
     pub fn get_query_timeout(&self) -> Duration {
         Duration::from_millis(self.connection.get_query_timeout_ms())
     }
+    pub fn with_mvcc_replication_snapshot<T>(
+        &self,
+        capture: impl FnOnce(&turso_core::mvcc::replication::MvccLogCursor) -> turso_core::Result<T>,
+    ) -> Result<T, TursoError> {
+        if self.sync_busy.is_some() {
+            return Err(TursoError::Misuse(
+                "MVCC log capture requires a local database".into(),
+            ));
+        }
+        let _guard = self.concurrent_guard.try_use()?;
+        Ok(self.connection.with_mvcc_replication_snapshot(capture)?)
+    }
+
+    pub fn read_mvcc_replication_log(
+        &self,
+        after: &turso_core::mvcc::replication::MvccLogCursor,
+        max_bytes: usize,
+    ) -> Result<turso_core::mvcc::replication::MvccLogRead, TursoError> {
+        if self.sync_busy.is_some() {
+            return Err(TursoError::Misuse(
+                "MVCC log capture requires a local database".into(),
+            ));
+        }
+        let _guard = self.concurrent_guard.try_use()?;
+        Ok(self
+            .connection
+            .read_mvcc_replication_log(after, max_bytes)?)
+    }
+
     pub fn get_auto_commit(&self) -> bool {
         self.connection.get_auto_commit()
     }
@@ -1406,7 +1435,7 @@ impl TursoConnection {
                 Ok(Some((
                     Box::new(TursoStatement {
                         async_io: self.async_io,
-                        concurrent_guard: Arc::new(ConcurrentGuard::new()),
+                        concurrent_guard: self.concurrent_guard.clone(),
                         sync_busy: self.sync_busy.clone(),
                         handle,
                         stmt_id,
@@ -2211,6 +2240,43 @@ mod tests {
             errors.iter().all(|e| matches!(e, TursoError::Misuse(_))),
             "all errors must have Misuse code: {errors:?}"
         );
+    }
+
+    #[test]
+    fn prepared_batch_statement_rejects_use_during_snapshot_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = TursoDatabase::new(TursoDatabaseConfig {
+            path: dir
+                .path()
+                .join("replication.db")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            experimental_features: None,
+            async_io: false,
+            encryption: None,
+            vfs: IoBackend::Default,
+            io: None,
+            db_file: None,
+            page_codec: None,
+            open_flags: OpenFlags::default(),
+        });
+        assert!(!db.open().unwrap().is_io());
+        let conn = db.connect().unwrap();
+        for sql in [
+            "PRAGMA journal_mode=mvcc",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY)",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+        ] {
+            conn.prepare_single(sql).unwrap().execute(None).unwrap();
+        }
+        let (mut stmt, _) = conn.prepare_first("SELECT 1; SELECT 2").unwrap().unwrap();
+        conn.with_mvcc_replication_snapshot(|_| {
+            assert!(matches!(stmt.step(None), Err(TursoError::Misuse(_))));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stmt.step(None).unwrap(), TursoStatusCode::Row);
     }
 
     #[test]

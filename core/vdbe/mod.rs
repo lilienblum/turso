@@ -717,10 +717,12 @@ impl ActiveOpStateSlot {
     }
 
     fn cleanup_journal_mode_checkpoint(&mut self) -> Result<()> {
-        match &mut self.state {
-            ActiveOpState::JournalMode(state) => state.cleanup_checkpoint(),
-            _ => Ok(()),
+        if let ActiveOpState::JournalMode(state) = &mut self.state {
+            let result = state.cleanup_checkpoint();
+            self.clear();
+            return result;
         }
+        Ok(())
     }
 
     active_state_accessor!(
