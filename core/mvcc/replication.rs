@@ -418,3 +418,6 @@ fn read_range(io: &Arc<dyn IO>, file: &dyn File, mut offset: u64, len: usize) ->
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+pub(super) mod tests;
