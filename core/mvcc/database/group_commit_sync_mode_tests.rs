@@ -397,6 +397,77 @@ fn mvcc_commit_receipt_for_a_conflicting_writer_leaves_no_gap() {
     );
 }
 
+#[test]
+fn mvcc_commit_receipt_upgrades_deferred_transactions_and_obeys_savepoints() {
+    let (db, writer, _, _) = replication_fixture("mvcc-receipt-deferred.db");
+    let reader = db.connect().unwrap();
+    writer.execute("PRAGMA foreign_keys=ON").unwrap();
+    writer.execute("BEGIN").unwrap();
+    writer
+        .execute("SELECT rootpage FROM main.sqlite_schema LIMIT 1")
+        .unwrap();
+    writer.execute("CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id REFERENCES t(pk) DEFERRABLE INITIALLY DEFERRED)").unwrap();
+    writer.execute("SAVEPOINT receipt").unwrap();
+    writer.stage_mvcc_commit_receipt(1, [1; 16]).unwrap();
+    writer.execute("COMMIT").unwrap();
+    assert_eq!(reader.mvcc_commit_receipt(1).unwrap(), Some([1; 16]));
+
+    writer.execute("BEGIN").unwrap();
+    writer
+        .execute("SELECT rootpage FROM main.sqlite_schema LIMIT 1")
+        .unwrap();
+    writer.execute("INSERT INTO child VALUES(17, 9)").unwrap();
+    writer.execute("SAVEPOINT receipt").unwrap();
+    let counters = (
+        writer.last_insert_rowid(),
+        writer.changes(),
+        writer.total_changes(),
+    );
+    writer.stage_mvcc_commit_receipt(2, [8; 16]).unwrap();
+    assert_eq!(
+        counters,
+        (
+            writer.last_insert_rowid(),
+            writer.changes(),
+            writer.total_changes()
+        )
+    );
+    assert!(writer.execute("COMMIT").is_err());
+    assert!(!writer.get_auto_commit());
+    writer.execute("ROLLBACK TO receipt").unwrap();
+    writer.execute("RELEASE receipt").unwrap();
+    assert_eq!(writer.mvcc_commit_receipt(2).unwrap(), None);
+    writer.execute("INSERT INTO t VALUES (9)").unwrap();
+    writer.stage_mvcc_commit_receipt(2, [2; 16]).unwrap();
+    writer.execute("COMMIT").unwrap();
+    assert_eq!(reader.mvcc_commit_receipt(2).unwrap(), Some([2; 16]));
+
+    for revision in 3..=4 {
+        writer.execute("BEGIN").unwrap();
+        if revision == 3 {
+            writer
+                .execute("SELECT rootpage FROM main.sqlite_schema LIMIT 1")
+                .unwrap();
+        }
+        let counters = (
+            writer.last_insert_rowid(),
+            writer.changes(),
+            writer.total_changes(),
+        );
+        writer.stage_mvcc_commit_receipt(revision, [3; 16]).unwrap();
+        assert_eq!(
+            counters,
+            (
+                writer.last_insert_rowid(),
+                writer.changes(),
+                writer.total_changes()
+            )
+        );
+        writer.execute("COMMIT").unwrap();
+        assert_eq!(reader.mvcc_commit_receipt(revision).unwrap(), Some([3; 16]));
+    }
+}
+
 fn replication_fixture(
     path: &str,
 ) -> (

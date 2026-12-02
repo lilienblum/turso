@@ -17,12 +17,6 @@ impl Connection {
                 "a commit receipt requires an explicit write transaction".into(),
             ));
         }
-        let Some((tx_id, TransactionMode::Write | TransactionMode::Concurrent)) = self.get_mv_tx()
-        else {
-            return Err(LimboError::InvalidArgument(
-                "a commit receipt requires an active MVCC writer".into(),
-            ));
-        };
         let rowid = receipt_rowid(revision)?;
         if self.mvcc_commit_receipt(revision)?.is_some() {
             return Err(LimboError::InvalidArgument(
@@ -33,6 +27,17 @@ impl Connection {
         let store = store.as_ref().ok_or_else(|| {
             LimboError::InvalidArgument("commit receipts require MVCC journaling".into())
         })?;
+        let (tx_id, mode) = self.get_mv_tx().ok_or_else(|| {
+            LimboError::InvalidArgument(
+                "a commit receipt requires an active MVCC transaction".into(),
+            )
+        })?;
+        if matches!(mode, TransactionMode::Read | TransactionMode::None) {
+            self.upgrade_main_mvcc_tx(store, &self.get_pager(), tx_id)?;
+            self.set_tx_state(crate::connection::TransactionState::Write {
+                schema_did_change: false,
+            });
+        }
         let table = self
             .schema
             .read()

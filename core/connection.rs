@@ -4958,6 +4958,17 @@ impl Connection {
         matches!(self.get_tx_state(), TransactionState::Write { .. })
     }
 
+    pub(crate) fn upgrade_main_mvcc_tx(
+        &self,
+        store: &MvStore,
+        pager: &Arc<Pager>,
+        tx_id: u64,
+    ) -> Result<()> {
+        store.begin_exclusive_tx(pager.clone(), Some(tx_id), self, None)?;
+        self.set_mv_tx(Some((tx_id, TransactionMode::Write)));
+        Ok(())
+    }
+
     pub(crate) fn get_mv_tx_id(&self) -> Option<u64> {
         self.mv_tx.read().map(|(tx_id, _)| tx_id)
     }

@@ -471,7 +471,7 @@ impl Connection {
         conn.last_insert_rowid()
     }
 
-    /// Stage an application-assigned receipt in the current explicit MVCC write transaction.
+    /// Stage an application-assigned receipt in the current explicit MVCC transaction.
     /// Serialize revision assignment through commit, using a fresh reader for the latest
     /// committed revision. Roll back the writer if staging fails. Disk sync errors require
     /// recovery before reusing a revision.
