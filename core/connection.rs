@@ -1076,6 +1076,7 @@ impl Connection {
         sql: impl AsRef<str>,
         origin: StatementOrigin,
     ) -> Result<Statement> {
+        self.db.require_finished_journal_mode()?;
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
@@ -2485,9 +2486,11 @@ impl Connection {
             && !is_memory_db
             && should_checkpoint_on_close
         {
-            self.pager
-                .load()
-                .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
+            if let Ok(_mode) = self.db.pin_journal_mode() {
+                self.pager
+                    .load()
+                    .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
+            }
         };
         Ok(())
     }

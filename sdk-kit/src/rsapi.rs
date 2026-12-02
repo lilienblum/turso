@@ -635,6 +635,7 @@ pub enum TursoStatusCode {
 
 #[derive(Debug, Clone)]
 pub enum TursoError {
+    JournalModeUncertain(String),
     Busy(String),
     BusySnapshot(String),
     Interrupt(String),
@@ -691,7 +692,9 @@ impl TursoError {
             TursoError::DatabaseFull(_) => capi::c::turso_status_code_t::TURSO_DATABASE_FULL,
             TursoError::NotAdb(_) => capi::c::turso_status_code_t::TURSO_NOTADB,
             TursoError::Corrupt(_) => capi::c::turso_status_code_t::TURSO_CORRUPT,
-            TursoError::IoError(..) => capi::c::turso_status_code_t::TURSO_IOERR,
+            TursoError::JournalModeUncertain(_) | TursoError::IoError(..) => {
+                capi::c::turso_status_code_t::TURSO_IOERR
+            }
         }
     }
 }
@@ -708,6 +711,7 @@ impl Display for TursoError {
             | TursoError::Readonly(s)
             | TursoError::DatabaseFull(s)
             | TursoError::NotAdb(s)
+            | TursoError::JournalModeUncertain(s)
             | TursoError::Corrupt(s) => f.write_str(s),
             TursoError::IoError(kind, op) => write!(f, "I/O error ({op}): {kind}"),
         }
@@ -743,6 +747,9 @@ impl From<LimboError> for TursoError {
                 TursoError::DatabaseFull(e.to_string())
             }
             LimboError::ReadOnly => TursoError::Readonly("database is readonly".to_string()),
+            err @ LimboError::JournalModeUncertain => {
+                TursoError::JournalModeUncertain(err.to_string())
+            }
             LimboError::Busy => TursoError::Busy("database is locked".to_string()),
             // Same-connection rejections carry SQLITE_BUSY semantics, but the
             // caller must finish/reset its own statement rather than wait.

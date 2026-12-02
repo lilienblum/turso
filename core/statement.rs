@@ -564,6 +564,7 @@ impl Statement {
     /// gated behind cheap flag tests and kept out of line. A row in the middle
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        self.program.connection.db.require_finished_journal_mode()?;
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
         // `prepare_step` must not re-register this statement as a root.
@@ -796,6 +797,7 @@ impl Statement {
         // running another statement.
         if res.is_err() {
             self.cleanup_orphaned_seq_inner_tx();
+            self.program.connection.db.require_finished_journal_mode()?;
         }
 
         // The interpreter chain carries a boxed error to keep per-row returns

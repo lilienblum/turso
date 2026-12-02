@@ -721,21 +721,27 @@ impl Drop for JournalModeReadGuard<'_> {
     }
 }
 
-pub(crate) struct JournalModeTransition(Arc<Database>);
+pub(crate) struct JournalModeTransition {
+    db: Arc<Database>,
+    header_write_started: bool,
+}
 
 impl JournalModeTransition {
-    pub(crate) fn begin_header_write(&self) {
-        self.0.journal_mode_lock.set_value_exclusive(1);
+    pub(crate) fn begin_header_write(&mut self) {
+        self.header_write_started = true;
     }
 
-    pub(crate) fn finish(&self) {
-        self.0.journal_mode_lock.set_value_exclusive(0);
+    pub(crate) fn finish(&mut self) {
+        self.header_write_started = false;
     }
 }
 
 impl Drop for JournalModeTransition {
     fn drop(&mut self) {
-        self.0.journal_mode_lock.unlock();
+        if self.header_write_started {
+            self.db.journal_mode_lock.set_value_exclusive(1);
+        }
+        self.db.journal_mode_lock.unlock();
     }
 }
 
@@ -753,16 +759,17 @@ impl Database {
         if !self.journal_mode_lock.write() {
             return Err(LimboError::Busy);
         }
-        let guard = JournalModeTransition(self.clone());
+        let guard = JournalModeTransition {
+            db: self.clone(),
+            header_write_started: false,
+        };
         self.require_finished_journal_mode()?;
         Ok(guard)
     }
 
-    fn require_finished_journal_mode(&self) -> Result<()> {
+    pub(crate) fn require_finished_journal_mode(&self) -> Result<()> {
         if self.journal_mode_lock.get_value() != 0 {
-            return Err(LimboError::InvalidArgument(
-                "reopen the database after an interrupted journal mode header change".into(),
-            ));
+            return Err(LimboError::JournalModeUncertain);
         }
         Ok(())
     }
@@ -2527,6 +2534,7 @@ impl Database {
         page_codec: Option<Arc<dyn PageCodec>>,
         stats: StatsRefresh,
     ) -> Result<Arc<Connection>> {
+        self.require_finished_journal_mode()?;
         if self.page_codec_id.is_some() && page_codec.is_none() {
             return Err(LimboError::InvalidArgument(
                 "database requires an external page codec".to_string(),

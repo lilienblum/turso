@@ -265,6 +265,7 @@ fn mvcc_replication_aborts_failed_journal_mode_changes_without_leaking_the_lock(
 fn interrupted_journal_mode(path: &str, fail_io: bool) {
     let (db, writer, io, cursor) = replication_fixture(path);
     let reader = db.connect().unwrap();
+    let mut previously_prepared = reader.prepare("INSERT INTO t VALUES(17)").unwrap();
     let (sender, held) = mpsc::channel();
     *io.hold_wal_header.lock().unwrap() = Some(sender);
     let mut change = writer.prepare("PRAGMA journal_mode=wal").unwrap();
@@ -284,7 +285,10 @@ fn interrupted_journal_mode(path: &str, fail_io: bool) {
             std::io::ErrorKind::Other,
             "journal header write failed",
         ));
-        assert!(change.step().is_err());
+        assert!(matches!(
+            change.step(),
+            Err(crate::LimboError::JournalModeUncertain)
+        ));
     } else {
         completion.complete(written);
         change.reset().unwrap();
@@ -293,12 +297,57 @@ fn interrupted_journal_mode(path: &str, fail_io: bool) {
     assert!(matches!(read, Err(crate::LimboError::Busy)));
     assert!(matches!(
         reader.with_mvcc_replication_snapshot(|_| Ok(())),
-        Err(crate::LimboError::InvalidArgument(_))
+        Err(crate::LimboError::JournalModeUncertain)
     ));
     assert!(matches!(
         reader.read_mvcc_replication_log(&cursor, 4096),
+        Err(crate::LimboError::JournalModeUncertain)
+    ));
+    assert!(matches!(
+        previously_prepared.step(),
+        Err(crate::LimboError::JournalModeUncertain)
+    ));
+    assert!(matches!(
+        db.connect(),
+        Err(crate::LimboError::JournalModeUncertain)
+    ));
+    drop((change, reader, writer, db));
+    let reused = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
+    assert!(matches!(
+        reused.connect(),
+        Err(crate::LimboError::JournalModeUncertain)
+    ));
+    drop((previously_prepared, reused));
+
+    let reopened = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
+    let fresh = reopened.connect().unwrap();
+    let rows = fresh
+        .prepare("PRAGMA journal_mode")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows[0][0].to_string(), "wal");
+    assert!(matches!(
+        fresh.with_mvcc_replication_snapshot(|_| Ok(())),
         Err(crate::LimboError::InvalidArgument(_))
     ));
+    fresh.execute("PRAGMA journal_mode=mvcc").unwrap();
+}
+
+#[test]
+fn mvcc_replication_retries_a_failed_checkpoint_before_journal_header_change() {
+    let (_db, writer, io, _) = replication_fixture("mvcc-replication-retry-journal-change.db");
+    writer.execute("INSERT INTO t VALUES(1)").unwrap();
+    *io.next_log_sync.lock().unwrap() = Some(LogSync::Fail);
+    assert!(writer.execute("PRAGMA journal_mode=wal").is_err());
+    assert!(io.next_log_sync.lock().unwrap().is_none());
+    writer.execute("PRAGMA journal_mode=wal").unwrap();
+    let rows = writer
+        .prepare("SELECT pk FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows[0][0].as_int(), Some(1));
 }
 
 #[test]
@@ -350,10 +399,14 @@ fn mvcc_commit_receipts_follow_the_user_transaction_and_its_snapshot() {
     assert_eq!(old_reader.latest_mvcc_commit_receipt().unwrap(), None);
 
     let syncs = io.syncs.load(Ordering::Acquire);
-    assert_eq!(exported(&observer, &start).0, start);
+    let unsynced = observer.read_mvcc_replication_log(&start, 4096).unwrap();
+    assert!(matches!(unsynced, MvccLogRead::Unsynced { tail_bytes } if tail_bytes > 0));
     *io.next_log_sync.lock().unwrap() = Some(LogSync::Fail);
     assert!(observer.sync_mvcc_commit_log().is_err());
-    assert_eq!(exported(&observer, &start).0, start);
+    assert_eq!(
+        observer.read_mvcc_replication_log(&start, 4096).unwrap(),
+        unsynced
+    );
     observer.sync_mvcc_commit_log().unwrap();
     assert!(exported(&observer, &start).0.offset > start.offset);
     assert_eq!(io.syncs.load(Ordering::Acquire), syncs + 2);

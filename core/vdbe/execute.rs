@@ -19166,7 +19166,7 @@ fn op_journal_mode_inner(
                     .active_op_state
                     .journal_mode()
                     .journal_transition
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .begin_header_write();
                 {
@@ -19241,7 +19241,7 @@ fn op_journal_mode_inner(
                     .active_op_state
                     .journal_mode()
                     .journal_transition
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .finish();
 
@@ -19283,7 +19283,7 @@ fn op_journal_mode_inner(
                     .active_op_state
                     .journal_mode()
                     .journal_transition
-                    .as_ref()
+                    .as_mut()
                     .unwrap()
                     .finish();
 

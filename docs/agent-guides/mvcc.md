@@ -16,6 +16,10 @@ PRAGMA journal_mode = 'mvcc';
 
 Runtime configuration, not a compile-time feature flag. Per-database setting.
 
+A journal change waits for checkpoint and header work to finish. A busy result means an active operation holds the mode or checkpoint lock. Finish that operation and retry. A failure before the mode header changes leaves the original mode available for another attempt on the same database.
+
+If the mode header write or subsequent bootstrap is interrupted, the Rust driver reports `Error::JournalModeUncertain` on further use. Drop every statement, connection, pool and database handle referencing the file in this process. Then reopen the file and query `PRAGMA journal_mode` to read the recovered mode before resuming writes or replication. Opening another connection while any old handle survives shares the same uncertain database instance.
+
 ## How It Works
 
 Standard WAL: single version per page, readers see snapshot at read mark time.

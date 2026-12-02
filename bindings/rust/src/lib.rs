@@ -86,6 +86,8 @@ pub(crate) use assert_send_sync;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{0}")]
+    JournalModeUncertain(String),
     #[error("SQL conversion failure: `{0}`")]
     ToSqlConversionFailure(BoxError),
     #[error("Query returned no rows")]
@@ -153,6 +155,9 @@ impl From<turso_sdk_kit::rsapi::TursoError> for Error {
             turso_sdk_kit::rsapi::TursoError::DatabaseFull(err) => Error::DatabaseFull(err),
             turso_sdk_kit::rsapi::TursoError::NotAdb(err) => Error::NotAdb(err),
             turso_sdk_kit::rsapi::TursoError::Corrupt(err) => Error::Corrupt(err),
+            turso_sdk_kit::rsapi::TursoError::JournalModeUncertain(message) => {
+                Error::JournalModeUncertain(message)
+            }
             turso_sdk_kit::rsapi::TursoError::IoError(kind, op) => Error::IoError(kind, op),
         }
     }
