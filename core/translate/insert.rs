@@ -85,12 +85,12 @@ use turso_macros::turso_assert;
 fn validate(
     table_name: &str,
     resolver: &Resolver,
-    _table: &Table,
     namespace: NamespaceRef,
     conn: &Arc<Connection>,
 ) -> Result<()> {
     // Check if this is a system table that should be protected from direct writes
-    if !conn.is_nested_stmt()
+    if resolver.origin != crate::statement::StatementOrigin::EngineSchemaWrite
+        && !conn.can_modify_internal_table(table_name)
         && !conn.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(table_name)
     {
