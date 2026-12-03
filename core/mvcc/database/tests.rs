@@ -23194,3 +23194,27 @@ fn dropping_connect_async_state_mid_wait_does_not_block() {
     let conn = db.connect();
     assert!(conn.schema.read().analyze_stats.table_stats("t1").is_some());
 }
+
+#[test]
+fn query_only_reads_preserve_sequence_state() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let writer = db.connect();
+    writer
+        .execute("CREATE SEQUENCE ticket START WITH 1")
+        .unwrap();
+    writer
+        .execute("CREATE VIEW next_ticket AS SELECT nextval('ticket') AS value")
+        .unwrap();
+    let reader = db.connect();
+    reader.execute("PRAGMA query_only=1").unwrap();
+    for sql in [
+        "SELECT value FROM next_ticket",
+        "SELECT setval('ticket', 50)",
+    ] {
+        assert!(matches!(reader.execute(sql), Err(LimboError::ReadOnly)));
+    }
+    assert_eq!(
+        get_rows(&writer, "SELECT nextval('ticket')")[0][0].as_int(),
+        Some(1)
+    );
+}

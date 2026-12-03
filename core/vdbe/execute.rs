@@ -4624,7 +4624,10 @@ pub fn op_transaction_inner(
             OpTransactionState::Start => {
                 let conn = program.connection.clone();
                 let mut started_secondary_tx = false;
-                if write && conn.is_readonly(*db) {
+                // A SELECT can run a write program, for example when it advances a
+                // sequence. Enforce query_only before entering that database.
+                if write && (conn.is_readonly(*db) || (statement_writes_db && conn.is_query_only()))
+                {
                     return Err(LimboError::ReadOnly.into());
                 }
                 let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
