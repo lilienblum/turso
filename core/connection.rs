@@ -6,6 +6,7 @@ use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
+use crate::schema::{table_write_access, TableWriteAccess};
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
@@ -1185,8 +1186,7 @@ impl Connection {
         self.nestedness.load(Ordering::SeqCst) > 0
     }
     pub(crate) fn can_modify_internal_table(&self, name: &str) -> bool {
-        self.is_nested_stmt()
-            && !name.eq_ignore_ascii_case(crate::mvcc::database::MVCC_META_TABLE_NAME)
+        self.is_nested_stmt() && table_write_access(name) != TableWriteAccess::EngineOnly
     }
 
     /// starts nested program execution
