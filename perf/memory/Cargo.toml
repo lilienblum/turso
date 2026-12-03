@@ -23,8 +23,8 @@ stacker = ["turso/stacker"]
 fts = ["turso/fts", "dep:tempfile", "dep:turso_core"]
 
 [dependencies]
-turso = { path = "../../bindings/rust", default-features = false }
-turso_core = { path = "../../core", optional = true, default-features = false, features = ["fs", "fts", "test_helper"] }
+turso = { package = "limebase-turso", path = "../../bindings/rust", default-features = false }
+turso_core = { package = "limebase-turso-core", path = "../../core", optional = true, default-features = false, features = ["fs", "fts", "test_helper"] }
 turso_parser = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, default-features = true, features = ["full"] }

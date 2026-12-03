@@ -1,11 +1,14 @@
 [package]
-name = "turso_sync_engine"
+name = "limebase-turso-sync-engine"
 description = "Turso sync engine"
-version.workspace = true
+version = "0.8.4-limebase.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/lilienblum/turso"
+
+[lib]
+name = "turso_sync_engine"
 
 [dependencies]
 turso_core = { workspace = true, features = ["conn_raw_api"] }

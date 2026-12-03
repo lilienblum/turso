@@ -1212,6 +1212,9 @@ dependencies = [
  "crossbeam-epoch",
  "ctor 0.5.0",
  "env_logger",
+ "limebase-turso",
+ "limebase-turso-core",
+ "limebase-turso-sdk-kit",
  "log",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
@@ -1225,13 +1228,10 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "turso",
  "turso-dbhash",
- "turso_core",
  "turso_ext",
  "turso_macros",
  "turso_parser",
- "turso_sdk_kit",
  "twox-hash",
  "zerocopy 0.8.26",
 ]
@@ -1763,6 +1763,7 @@ dependencies = [
  "clap",
  "comfy-table",
  "indexmap 2.11.1",
+ "limebase-turso-core",
  "parking_lot",
  "proptest",
  "rand 0.9.4",
@@ -1774,7 +1775,6 @@ dependencies = [
  "sql_gen_prop",
  "tracing",
  "tracing-subscriber",
- "turso_core",
  "turso_parser",
 ]
 
@@ -1973,10 +1973,10 @@ dependencies = [
  "clap",
  "futures",
  "hex",
+ "limebase-turso",
  "rand 0.9.4",
  "tokio",
  "tracing-subscriber",
- "turso",
 ]
 
 [[package]]
@@ -3557,6 +3557,7 @@ dependencies = [
  "indexmap 2.11.1",
  "itertools 0.14.0",
  "json5",
+ "limebase-turso-core",
  "notify",
  "parking_lot",
  "rand 0.9.4",
@@ -3574,7 +3575,6 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "turso_core",
  "turso_macros",
  "turso_parser",
 ]
@@ -3584,6 +3584,182 @@ name = "limbo_sqlite_test_ext"
 version = "0.8.4"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "limebase-turso"
+version = "0.8.4-limebase.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "limebase-turso-core",
+ "limebase-turso-sdk-kit",
+ "limebase-turso-sync-sdk-kit",
+ "mimalloc",
+ "rand 0.9.4",
+ "rand_chacha 0.9.0",
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.16",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "limebase-turso-core"
+version = "0.8.4-limebase.1"
+dependencies = [
+ "aegis",
+ "aes",
+ "aes-gcm",
+ "allocator-api2 0.4.0",
+ "antithesis_sdk",
+ "arc-swap",
+ "aristo",
+ "asserting",
+ "bigdecimal",
+ "bitflags 2.9.4",
+ "branches",
+ "bumpalo",
+ "bytemuck",
+ "cfg_aliases",
+ "cfg_block",
+ "chrono",
+ "codspeed-criterion-compat",
+ "codspeed-divan-compat",
+ "crc32c",
+ "crc32fast",
+ "criterion",
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "either",
+ "env_logger",
+ "fallible-iterator 0.3.0",
+ "fastbloom",
+ "getrandom 0.2.15",
+ "getrandom 0.3.2",
+ "hex",
+ "icu_collator",
+ "icu_locale",
+ "intrusive-collections",
+ "io-uring",
+ "libc",
+ "libloading 0.8.6",
+ "libm",
+ "loom",
+ "memory-stats",
+ "miette",
+ "mimalloc",
+ "num-bigint 0.4.6",
+ "num-traits",
+ "pack1",
+ "parking_lot",
+ "pastey",
+ "polling",
+ "pprof 0.14.0",
+ "quickcheck",
+ "quickcheck_macros",
+ "rand 0.9.4",
+ "rand_chacha 0.9.0",
+ "rapidhash",
+ "regex",
+ "regex-syntax 0.8.5",
+ "roaring",
+ "rstest",
+ "rusqlite",
+ "rustc-hash 2.1.1",
+ "rustix 1.0.7",
+ "ryu",
+ "serde",
+ "serde_json",
+ "shuttle",
+ "simdutf8",
+ "simsimd",
+ "smallvec",
+ "sorted-vec",
+ "stacker",
+ "strum",
+ "strum_macros",
+ "tantivy",
+ "tempfile",
+ "test-log",
+ "thiserror 2.0.16",
+ "tracing",
+ "tracing-subscriber",
+ "turso_ext",
+ "turso_macros",
+ "turso_parser",
+ "twox-hash",
+ "uncased",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "limebase-turso-sdk-kit"
+version = "0.8.4-limebase.1"
+dependencies = [
+ "bindgen 0.69.5",
+ "env_logger",
+ "limebase-turso-core",
+ "parking_lot",
+ "tempfile",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "turso_ext",
+ "turso_sdk_kit_macros",
+]
+
+[[package]]
+name = "limebase-turso-sync-engine"
+version = "0.8.4-limebase.1"
+dependencies = [
+ "base64",
+ "bytes",
+ "crc32c",
+ "ctor 0.4.2",
+ "futures",
+ "genawaiter",
+ "http",
+ "libc",
+ "limebase-turso-core",
+ "prost 0.14.1",
+ "rand 0.9.4",
+ "rand_chacha 0.9.0",
+ "roaring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.16",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "turso_parser",
+ "uuid",
+]
+
+[[package]]
+name = "limebase-turso-sync-sdk-kit"
+version = "0.8.4-limebase.1"
+dependencies = [
+ "bindgen 0.69.5",
+ "env_logger",
+ "genawaiter",
+ "limebase-turso-core",
+ "limebase-turso-sdk-kit",
+ "limebase-turso-sync-engine",
+ "parking_lot",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "turso_sdk_kit_macros",
 ]
 
 [[package]]
@@ -3797,6 +3973,8 @@ dependencies = [
  "anyhow",
  "clap",
  "dhat",
+ "limebase-turso",
+ "limebase-turso-core",
  "memory-stats",
  "rand 0.9.4",
  "serde",
@@ -3806,8 +3984,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "turso",
- "turso_core",
  "turso_parser",
 ]
 
@@ -4828,10 +5004,10 @@ name = "py-turso"
 version = "0.8.4"
 dependencies = [
  "anyhow",
+ "limebase-turso-sdk-kit",
+ "limebase-turso-sync-sdk-kit",
  "pyo3",
  "pyo3-build-config",
- "turso_sdk_kit",
- "turso_sync_sdk_kit",
  "version_check",
 ]
 
@@ -4898,9 +5074,9 @@ name = "query-batch-benchmark"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "limebase-turso",
  "rusqlite",
  "tokio",
- "turso",
  "turso_macros",
 ]
 
@@ -6178,13 +6354,13 @@ dependencies = [
  "hex",
  "indexmap 2.11.1",
  "itertools 0.14.0",
+ "limebase-turso-core",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
  "schemars 1.0.4",
  "serde",
  "strum",
  "tracing",
- "turso_core",
  "turso_parser",
 ]
 
@@ -6201,6 +6377,7 @@ dependencies = [
  "glob",
  "indicatif",
  "itertools 0.14.0",
+ "limebase-turso",
  "logos",
  "miette",
  "num_cpus",
@@ -6217,7 +6394,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.16",
  "tokio",
- "turso",
  "turso_parser",
  "turso_pg_client",
 ]
@@ -7097,39 +7273,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "turso"
-version = "0.8.4"
-dependencies = [
- "anyhow",
- "bytes",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "mimalloc",
- "rand 0.9.4",
- "rand_chacha 0.9.0",
- "reqwest",
- "serde_json",
- "tempfile",
- "thiserror 2.0.16",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "turso_core",
- "turso_sdk_kit",
- "turso_sync_sdk_kit",
-]
-
-[[package]]
 name = "turso-dbhash"
 version = "0.8.4"
 dependencies = [
  "clap",
  "hex",
+ "limebase-turso-core",
  "sha1",
  "tempfile",
- "turso_core",
 ]
 
 [[package]]
@@ -7137,8 +7288,8 @@ name = "turso-java"
 version = "0.8.4"
 dependencies = [
  "jni",
+ "limebase-turso-core",
  "thiserror 2.0.16",
- "turso_core",
 ]
 
 [[package]]
@@ -7147,8 +7298,8 @@ version = "0.8.4"
 dependencies = [
  "anyhow",
  "clap",
+ "limebase-turso-core",
  "serde_json",
- "turso_core",
 ]
 
 [[package]]
@@ -7157,9 +7308,9 @@ version = "0.8.4"
 dependencies = [
  "clap",
  "libc",
+ "limebase-turso",
  "rusqlite",
  "tokio",
- "turso",
 ]
 
 [[package]]
@@ -7181,6 +7332,8 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "limbo_completion",
+ "limebase-turso-core",
+ "limebase-turso-sync-engine",
  "miette",
  "mimalloc",
  "nu-ansi-term",
@@ -7199,100 +7352,8 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "turso_core",
  "turso_parser",
- "turso_sync_engine",
  "validator",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "turso_core"
-version = "0.8.4"
-dependencies = [
- "aegis",
- "aes",
- "aes-gcm",
- "allocator-api2 0.4.0",
- "antithesis_sdk",
- "arc-swap",
- "aristo",
- "asserting",
- "bigdecimal",
- "bitflags 2.9.4",
- "branches",
- "bumpalo",
- "bytemuck",
- "cfg_aliases",
- "cfg_block",
- "chrono",
- "codspeed-criterion-compat",
- "codspeed-divan-compat",
- "crc32c",
- "crc32fast",
- "criterion",
- "crossbeam-epoch",
- "crossbeam-utils",
- "either",
- "env_logger",
- "fallible-iterator 0.3.0",
- "fastbloom",
- "getrandom 0.2.15",
- "getrandom 0.3.2",
- "hex",
- "icu_collator",
- "icu_locale",
- "intrusive-collections",
- "io-uring",
- "libc",
- "libloading 0.8.6",
- "libm",
- "loom",
- "memory-stats",
- "miette",
- "mimalloc",
- "num-bigint 0.4.6",
- "num-traits",
- "pack1",
- "parking_lot",
- "pastey",
- "polling",
- "pprof 0.14.0",
- "quickcheck",
- "quickcheck_macros",
- "rand 0.9.4",
- "rand_chacha 0.9.0",
- "rapidhash",
- "regex",
- "regex-syntax 0.8.5",
- "roaring",
- "rstest",
- "rusqlite",
- "rustc-hash 2.1.1",
- "rustix 1.0.7",
- "ryu",
- "serde",
- "serde_json",
- "shuttle",
- "simdutf8",
- "simsimd",
- "smallvec",
- "sorted-vec",
- "stacker",
- "strum",
- "strum_macros",
- "tantivy",
- "tempfile",
- "test-log",
- "thiserror 2.0.16",
- "tracing",
- "tracing-subscriber",
- "turso_ext",
- "turso_macros",
- "turso_parser",
- "twox-hash",
- "uncased",
- "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -7330,12 +7391,12 @@ name = "turso_node"
 version = "0.8.4"
 dependencies = [
  "chrono",
+ "limebase-turso-core",
  "napi",
  "napi-build",
  "napi-derive",
  "tracing",
  "tracing-subscriber",
- "turso_core",
  "turso_parser",
 ]
 
@@ -7362,10 +7423,10 @@ name = "turso_pg"
 version = "0.8.4"
 dependencies = [
  "chrono",
+ "limebase-turso-core",
  "parking_lot",
  "rustc-hash 2.1.1",
  "tempfile",
- "turso_core",
  "turso_ext",
  "turso_parser",
  "turso_pg_parser",
@@ -7405,10 +7466,10 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
+ "limebase-turso-core",
  "pgwire",
  "tokio",
  "tracing",
- "turso_core",
  "turso_pg",
 ]
 
@@ -7420,6 +7481,9 @@ dependencies = [
  "assert_cmd",
  "ctor 0.5.0",
  "env_logger",
+ "limebase-turso",
+ "limebase-turso-core",
+ "limebase-turso-sdk-kit",
  "log",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
@@ -7432,32 +7496,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "turso",
  "turso-dbhash",
- "turso_core",
  "turso_ext",
  "turso_macros",
  "turso_parser",
  "turso_pg",
- "turso_sdk_kit",
  "twox-hash",
  "zerocopy 0.8.26",
-]
-
-[[package]]
-name = "turso_sdk_kit"
-version = "0.8.4"
-dependencies = [
- "bindgen 0.69.5",
- "env_logger",
- "parking_lot",
- "tempfile",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "turso_core",
- "turso_ext",
- "turso_sdk_kit_macros",
 ]
 
 [[package]]
@@ -7499,9 +7544,9 @@ name = "turso_serverless_differential"
 version = "0.8.4"
 dependencies = [
  "hegeltest",
+ "limebase-turso",
  "serde_json",
  "tokio",
- "turso",
  "turso_serverless",
  "turso_serverless_conformance",
 ]
@@ -7513,11 +7558,11 @@ dependencies = [
  "cc",
  "env_logger",
  "libc",
+ "limebase-turso-core",
  "tempfile",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "turso_core",
  "turso_ext",
  "vcpkg",
 ]
@@ -7530,6 +7575,8 @@ dependencies = [
  "clap",
  "hex",
  "indicatif",
+ "limebase-turso",
+ "limebase-turso-core",
  "rand 0.9.4",
  "rusqlite",
  "serde_json",
@@ -7538,37 +7585,7 @@ dependencies = [
  "tokio",
  "tracing-appender",
  "tracing-subscriber",
- "turso",
- "turso_core",
  "turso_macros",
-]
-
-[[package]]
-name = "turso_sync_engine"
-version = "0.8.4"
-dependencies = [
- "base64",
- "bytes",
- "crc32c",
- "ctor 0.4.2",
- "futures",
- "genawaiter",
- "http",
- "libc",
- "prost 0.14.1",
- "rand 0.9.4",
- "rand_chacha 0.9.0",
- "roaring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.16",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "turso_core",
- "turso_parser",
- "uuid",
 ]
 
 [[package]]
@@ -7576,31 +7593,14 @@ name = "turso_sync_js"
 version = "0.8.4"
 dependencies = [
  "genawaiter",
+ "limebase-turso-core",
+ "limebase-turso-sync-engine",
  "napi",
  "napi-build",
  "napi-derive",
  "tracing",
  "tracing-subscriber",
- "turso_core",
  "turso_node",
- "turso_sync_engine",
-]
-
-[[package]]
-name = "turso_sync_sdk_kit"
-version = "0.8.4"
-dependencies = [
- "bindgen 0.69.5",
- "env_logger",
- "genawaiter",
- "parking_lot",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "turso_core",
- "turso_sdk_kit",
- "turso_sdk_kit_macros",
- "turso_sync_engine",
 ]
 
 [[package]]
@@ -7610,6 +7610,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "limebase-turso-core",
  "memmap2",
  "rand 0.9.4",
  "rand_chacha 0.9.0",
@@ -7618,7 +7619,6 @@ dependencies = [
  "sql_generation",
  "tracing",
  "tracing-subscriber",
- "turso_core",
  "turso_parser",
  "twox-hash",
  "windows-sys 0.61.2",
@@ -7639,6 +7639,7 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "limbo_completion",
+ "limebase-turso-core",
  "mimalloc",
  "nu-ansi-term",
  "rustyline",
@@ -7651,7 +7652,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "turso_core",
  "turso_pg",
  "turso_pg_server",
  "validator",
@@ -7673,9 +7673,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "limebase-turso",
  "rusqlite",
  "tokio",
- "turso",
 ]
 
 [[package]]
