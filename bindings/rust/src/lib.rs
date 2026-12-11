@@ -396,6 +396,11 @@ struct Execute {
     _operation_guard: Option<connection::ConnectionOperationGuard>,
 }
 
+enum Step {
+    Row(Row),
+    Done(Option<i64>),
+}
+
 assert_send_sync!(Execute);
 
 impl Future for Execute {
@@ -416,13 +421,10 @@ impl Future for Execute {
 }
 
 impl Statement {
-    fn step(
-        &self,
-        columns: Option<usize>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Result<Option<Row>>> {
+    fn step(&self, columns: Option<usize>, cx: &mut std::task::Context<'_>) -> Poll<Result<Step>> {
         let mut stmt = self.inner.lock().unwrap();
-        match stmt.step(Some(cx.waker()))? {
+        let (status, last_insert_rowid) = stmt.step_with_last_insert_rowid(Some(cx.waker()))?;
+        match status {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
                 if let Some(columns) = columns {
                     let mut values = Vec::with_capacity(columns);
@@ -430,14 +432,16 @@ impl Statement {
                         let value = stmt.row_value(i)?;
                         values.push(value);
                     }
-                    Poll::Ready(Ok(Some(Row { values })))
+                    Poll::Ready(Ok(Step::Row(Row { values })))
                 } else {
                     Poll::Ready(Err(Error::Misuse(
                         "unexpected row during execution".to_string(),
                     )))
                 }
             }
-            turso_sdk_kit::rsapi::TursoStatusCode::Done => Poll::Ready(Ok(None)),
+            turso_sdk_kit::rsapi::TursoStatusCode::Done => {
+                Poll::Ready(Ok(Step::Done(last_insert_rowid)))
+            }
             turso_sdk_kit::rsapi::TursoStatusCode::Io => {
                 stmt.run_io()?;
                 if let Some(extra_io) = &self.conn.extra_io {

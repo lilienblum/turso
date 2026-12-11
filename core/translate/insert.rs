@@ -965,7 +965,7 @@ pub fn translate_insert(
     resolver.register_affinities.clear();
     resolver.register_collations.clear();
 
-    let mut insert_flags = InsertFlags::new();
+    let mut insert_flags = InsertFlags::new().report_insert_rowid();
 
     // For REPLACE (statement-level or constraint-level), we need to force a seek on the
     // insert, as we may have already deleted the conflicting row and the cursor is not

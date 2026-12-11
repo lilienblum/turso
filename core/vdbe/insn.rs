@@ -184,6 +184,7 @@ impl InsertFlags {
     pub const SKIP_LAST_ROWID: u8 = 0x08; // Flag indicating that last_insert_rowid() must not be updated
     pub const SKIP_STATEMENT_CHANGE_COUNT: u8 = 0x10; // Flag indicating that changes() must not count this insert
     pub const SKIP_ALL_CHANGE_COUNTS: u8 = 0x20; // Flag indicating that neither changes() nor total_changes() must count this insert
+    pub(crate) const REPORT_INSERT_ROWID: u8 = 0x40;
 
     pub fn new() -> Self {
         InsertFlags(0)
@@ -191,6 +192,11 @@ impl InsertFlags {
 
     pub fn has(&self, flag: u8) -> bool {
         (self.0 & flag) != 0
+    }
+
+    pub(crate) fn report_insert_rowid(mut self) -> Self {
+        self.0 |= Self::REPORT_INSERT_ROWID;
+        self
     }
 
     pub fn require_seek(mut self) -> Self {

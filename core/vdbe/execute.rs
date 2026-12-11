@@ -1722,6 +1722,9 @@ pub fn op_vupdate(
     match result {
         Ok(Some(new_rowid)) => {
             state.record_rows_written(1);
+            if matches!(argv[0], Value::Null) {
+                state.last_insert_rowid = Some(new_rowid);
+            }
             if *conflict_action == 5 {
                 // ResolveType::Replace
                 program.connection.update_last_rowid(new_rowid);
@@ -12692,6 +12695,9 @@ pub fn op_insert(
                             state,
                             cursor.insert(&BTreeKey::new_table_rowid(key, Some(&record)))
                         );
+                        if flag.has(InsertFlags::REPORT_INSERT_ROWID) {
+                            state.last_insert_rowid = Some(key);
+                        }
                     } else {
                         return_if_io!(
                             state,

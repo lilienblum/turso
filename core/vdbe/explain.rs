@@ -1,6 +1,6 @@
 use crate::vdbe::{
     builder::CursorType,
-    insn::{IntegrityCkData, RegisterOrLiteral, SorterOpenData},
+    insn::{InsertFlags, IntegrityCkData, RegisterOrLiteral, SorterOpenData},
 };
 use crate::HashSet;
 use turso_parser::ast::{ResolveType, SortOrder};
@@ -1617,7 +1617,7 @@ pub fn insn_to_row(
                 *record_reg as i64,
                 *key_reg as i64,
                 Value::build_text(table_name.clone()),
-                flag.0 as i64,
+                i64::from(flag.0 & !InsertFlags::REPORT_INSERT_ROWID),
                 format!("intkey=r[{key_reg}] data=r[{record_reg}]"),
             ),
             Insn::Delete { cursor_id, table_name, .. } => (

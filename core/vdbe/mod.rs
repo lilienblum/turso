@@ -1015,6 +1015,7 @@ pub struct ProgramState {
     has_stmt_transaction: bool,
     pub n_change: AtomicI64,
     pub n_total_change: AtomicI64,
+    pub(crate) last_insert_rowid: Option<i64>,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
@@ -1101,6 +1102,7 @@ impl ProgramState {
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
+            last_insert_rowid: None,
             explain_state: RwLock::new(ExplainState::default()),
             pending_fail_error: None,
             pending_fail_prepare_error: None,
@@ -1267,6 +1269,7 @@ impl ProgramState {
         self.attached_savepoint_pagers.clear();
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
+        self.last_insert_rowid = None;
         // reset has exclusive access, so no lock or atomic store is needed.
         self.explain_state.get_mut().clear();
         self.pending_fail_error = None;
