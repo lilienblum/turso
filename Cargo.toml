@@ -127,20 +127,20 @@ repository = "https://github.com/tursodatabase/turso"
 
 [workspace.dependencies]
 chumsky = { version = "0.13", default-features = false, features = ["std"] }
-turso = { path = "bindings/rust", version = "0.9.0-pre.9" }
+turso = { path = "bindings/rust", package = "limebase-turso", version = "=0.9.0-limebase.1" }
 turso_node = { path = "bindings/javascript", version = "0.9.0-pre.9" }
-turso_sdk_kit = { path = "sdk-kit", version = "0.9.0-pre.9" }
-turso_sdk_kit_macros = { path = "sdk-kit-macros", version = "0.9.0-pre.9" }
-turso_sync_sdk_kit = { path = "sync/sdk-kit", version = "0.9.0-pre.9" }
+turso_sdk_kit = { path = "sdk-kit", package = "limebase-turso-sdk-kit", version = "=0.9.0-limebase.1" }
+turso_sdk_kit_macros = { path = "sdk-kit-macros", package = "limebase-turso-sdk-kit-macros", version = "=0.9.0-limebase.1" }
+turso_sync_sdk_kit = { path = "sync/sdk-kit", package = "limebase-turso-sync-sdk-kit", version = "=0.9.0-limebase.1" }
 limbo_completion = { path = "extensions/completion", version = "0.9.0-pre.9" }
 limbo_csv = { path = "extensions/csv", version = "0.9.0-pre.9" }
-turso_ast = { path = "ast", version = "0.9.0-pre.9" }
-turso_core = { path = "core", version = "0.9.0-pre.9" }
-turso_sync_engine = { path = "sync/engine", version = "0.9.0-pre.9" }
-turso_ext = { path = "extensions/core", version = "0.9.0-pre.9" }
-turso_macros = { path = "macros", version = "0.9.0-pre.9" }
-turso_parser = { path = "sqlite/parser", version = "0.9.0-pre.9" }
-turso_sqlite = { path = "sqlite/frontend", version = "0.9.0-pre.9" }
+turso_ast = { path = "ast", package = "limebase-turso-ast", version = "=0.9.0-limebase.1" }
+turso_core = { path = "core", package = "limebase-turso-core", version = "=0.9.0-limebase.1" }
+turso_sync_engine = { path = "sync/engine", package = "limebase-turso-sync-engine", version = "=0.9.0-limebase.1" }
+turso_ext = { path = "extensions/core", package = "limebase-turso-ext", version = "=0.9.0-limebase.1" }
+turso_macros = { path = "macros", package = "limebase-turso-macros", version = "=0.9.0-limebase.1" }
+turso_parser = { path = "sqlite/parser", package = "limebase-turso-parser", version = "=0.9.0-limebase.1" }
+turso_sqlite = { path = "sqlite/frontend", package = "limebase-turso-sqlite", version = "=0.9.0-limebase.1" }
 turso_pg = { path = "postgres/frontend", version = "0.9.0-pre.9" }
 turso_pg_catalog = { path = "postgres/catalog", version = "0.9.0-pre.9" }
 turso_pg_typing = { path = "postgres/typing", version = "0.9.0-pre.9" }

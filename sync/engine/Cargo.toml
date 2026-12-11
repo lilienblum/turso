@@ -1,19 +1,22 @@
 [package]
-name = "turso_sync_engine"
+name = "limebase-turso-sync-engine"
 description = "Turso sync engine"
-version.workspace = true
+version = "0.9.0-limebase.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/lilienblum/turso"
+
+[lib]
+name = "turso_sync_engine"
 
 [features]
 default = ["simd"]
 simd = ["turso_core/simd"]
 
 [dependencies]
-turso_sqlite = { path = "../../sqlite/frontend", version = "0.9.0-pre.9" }
-turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = [
+turso_sqlite = { package = "limebase-turso-sqlite", path = "../../sqlite/frontend", version = "=0.9.0-limebase.1" }
+turso_core = { package = "limebase-turso-core", path = "../../core", version = "=0.9.0-limebase.1", default-features = false, features = [
     "baseline",
     "conn_raw_api",
 ] }
@@ -40,7 +43,7 @@ libc = { version = "0.2.172" }
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
-turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = ["io_memory_yield"] }
+turso_core = { package = "limebase-turso-core", path = "../../core", version = "=0.9.0-limebase.1", default-features = false, features = ["io_memory_yield"] }
 ctor = "0.4.2"
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

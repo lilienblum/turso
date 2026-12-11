@@ -1,16 +1,19 @@
 # Copyright 2025 the Turso authors. All rights reserved. MIT license.
 
 [package]
-name = "turso"
-version.workspace = true
+name = "limebase-turso"
+version = "0.9.0-limebase.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/lilienblum/turso"
 description = "Turso Rust API"
 
 [lints]
 workspace = true
+
+[lib]
+name = "turso"
 
 [features]
 default = ["mimalloc", "fts", "simd", "tls-aws-lc"]
@@ -41,12 +44,12 @@ tls-aws-lc = ["hyper-rustls?/aws-lc-rs", "rustls?/aws_lc_rs", "rustls?/prefer-po
 tls-ring = ["hyper-rustls?/ring", "rustls?/ring"]
 
 [dependencies]
-turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = ["baseline"] }
-turso_sdk_kit = { path = "../../sdk-kit", version = "0.9.0-pre.9", default-features = false, features = [
+turso_core = { package = "limebase-turso-core", path = "../../core", version = "=0.9.0-limebase.1", default-features = false, features = ["baseline"] }
+turso_sdk_kit = { package = "limebase-turso-sdk-kit", path = "../../sdk-kit", version = "=0.9.0-limebase.1", default-features = false, features = [
     "encryption",
     "pure-rust-crypto",
 ] }
-turso_sync_sdk_kit = { path = "../../sync/sdk-kit", version = "0.9.0-pre.9", default-features = false, optional = true }
+turso_sync_sdk_kit = { package = "limebase-turso-sync-sdk-kit", path = "../../sync/sdk-kit", version = "=0.9.0-limebase.1", default-features = false, optional = true }
 thiserror = { workspace = true }
 tracing-subscriber.workspace = true
 tracing.workspace = true

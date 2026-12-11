@@ -1,12 +1,12 @@
 # Copyright 2023-2025 the Turso authors. All rights reserved. MIT license.
 
 [package]
-name = "turso_core"
-version.workspace = true
+name = "limebase-turso-core"
+version = "0.9.0-limebase.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/lilienblum/turso"
 description = "The Turso database library"
 
 [lints]

@@ -1,11 +1,11 @@
 [package]
-name = "turso_sync_sdk_kit"
+name = "limebase-turso-sync-sdk-kit"
 description = "Low-level C ABI for Turso Cloud sync in language bindings. For Rust applications, use the `turso` crate instead."
-version.workspace = true
+version = "0.9.0-limebase.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/lilienblum/turso"
 
 [features]
 default = ["simd"]
@@ -14,14 +14,15 @@ fts = ["turso_core/fts", "turso_sdk_kit/fts"]
 simd = ["turso_core/simd", "turso_sync_engine/simd", "turso_sdk_kit/simd"]
 
 [lib]
+name = "turso_sync_sdk_kit"
 doc = false
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 env_logger = { workspace = true, default-features = false }
-turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = ["baseline"] }
-turso_sync_engine = { path = "../engine", version = "0.9.0-pre.9", default-features = false }
-turso_sdk_kit = { path = "../../sdk-kit", version = "0.9.0-pre.9", default-features = false, features = [
+turso_core = { package = "limebase-turso-core", path = "../../core", version = "=0.9.0-limebase.1", default-features = false, features = ["baseline"] }
+turso_sync_engine = { package = "limebase-turso-sync-engine", path = "../engine", version = "=0.9.0-limebase.1", default-features = false }
+turso_sdk_kit = { package = "limebase-turso-sdk-kit", path = "../../sdk-kit", version = "=0.9.0-limebase.1", default-features = false, features = [
     "encryption",
     "pure-rust-crypto",
 ] }
@@ -40,7 +41,7 @@ tracing-appender = { workspace = true }
 bytes = "1.11.1"
 prost = "0.14.1"
 tempfile = { workspace = true }
-turso_core = { path = "../../core", default-features = false, features = ["baseline", "io_memory_yield"] }
+turso_core = { package = "limebase-turso-core", path = "../../core", default-features = false, features = ["baseline", "io_memory_yield"] }
 turso_sqlite = { workspace = true }
 
 [build-dependencies]

@@ -1,10 +1,10 @@
 [package]
-name = "turso_parser"
-version.workspace = true
+name = "limebase-turso-parser"
+version = "0.9.0-limebase.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/lilienblum/turso"
 description = "The Turso parser library"
 
 [lints]

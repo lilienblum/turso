@@ -1,20 +1,21 @@
 [package]
-name = "turso_sqlite"
-version.workspace = true
+name = "limebase-turso-sqlite"
+version = "0.9.0-limebase.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+repository = "https://github.com/lilienblum/turso"
 description = "SQLite frontend for Turso"
 
 [lib]
+name = "turso_sqlite"
 path = "lib.rs"
 
 [features]
 fts = ["turso_core/fts"]
 
 [dependencies]
-turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = ["fs"] }
+turso_core = { package = "limebase-turso-core", path = "../../core", version = "=0.9.0-limebase.1", default-features = false, features = ["fs"] }
 turso_parser = { workspace = true }
 
 [dev-dependencies]
