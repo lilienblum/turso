@@ -2278,9 +2278,11 @@ impl Program {
                 state.execution_state = ProgramExecutionState::Done;
             }
             ProgramStep::Interrupt => {
+                state.last_insert_rowid = None;
                 state.execution_state = ProgramExecutionState::Interrupted;
             }
             ProgramStep::Error(_) => {
+                state.last_insert_rowid = None;
                 state.execution_state = ProgramExecutionState::Failed;
             }
             _ => {}
