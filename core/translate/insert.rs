@@ -305,7 +305,7 @@ pub fn translate_insert(
     if program.trigger.is_some() && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
-    validate(table_name.as_str(), resolver, &table, namespace, connection)?;
+    validate(table_name.as_str(), resolver, namespace, connection)?;
     let lowercase_name = table.legacy_name_ref();
     roles::check_write_privileges(
         resolver,
