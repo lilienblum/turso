@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso"
-version = "0.8.4-limebase.1"
+version = "0.8.4-limebase.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-core"
-version = "0.8.4-limebase.1"
+version = "0.8.4-limebase.2"
 dependencies = [
  "aegis",
  "aes",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sdk-kit"
-version = "0.8.4-limebase.1"
+version = "0.8.4-limebase.2"
 dependencies = [
  "bindgen 0.69.5",
  "env_logger",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sync-engine"
-version = "0.8.4-limebase.1"
+version = "0.8.4-limebase.2"
 dependencies = [
  "base64",
  "bytes",
@@ -3747,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sync-sdk-kit"
-version = "0.8.4-limebase.1"
+version = "0.8.4-limebase.2"
 dependencies = [
  "bindgen 0.69.5",
  "env_logger",

@@ -2,7 +2,7 @@
 
 [package]
 name = "limebase-turso"
-version = "0.8.4-limebase.1"
+version = "0.8.4-limebase.2"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

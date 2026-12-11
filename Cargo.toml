@@ -106,14 +106,14 @@ license = "MIT"
 repository = "https://github.com/tursodatabase/turso"
 
 [workspace.dependencies]
-turso = { package = "limebase-turso", path = "bindings/rust", version = "=0.8.4-limebase.1" }
+turso = { package = "limebase-turso", path = "bindings/rust", version = "=0.8.4-limebase.2" }
 turso_node = { path = "bindings/javascript", version = "0.8.4" }
-turso_sdk_kit = { package = "limebase-turso-sdk-kit", path = "sdk-kit", version = "=0.8.4-limebase.1" }
+turso_sdk_kit = { package = "limebase-turso-sdk-kit", path = "sdk-kit", version = "=0.8.4-limebase.2" }
 turso_sdk_kit_macros = { path = "sdk-kit-macros", version = "=0.8.4" }
-turso_sync_sdk_kit = { package = "limebase-turso-sync-sdk-kit", path = "sync/sdk-kit", version = "=0.8.4-limebase.1" }
+turso_sync_sdk_kit = { package = "limebase-turso-sync-sdk-kit", path = "sync/sdk-kit", version = "=0.8.4-limebase.2" }
 limbo_completion = { path = "extensions/completion", version = "0.8.4" }
-turso_core = { package = "limebase-turso-core", path = "core", version = "=0.8.4-limebase.1" }
-turso_sync_engine = { package = "limebase-turso-sync-engine", path = "sync/engine", version = "=0.8.4-limebase.1" }
+turso_core = { package = "limebase-turso-core", path = "core", version = "=0.8.4-limebase.2" }
+turso_sync_engine = { package = "limebase-turso-sync-engine", path = "sync/engine", version = "=0.8.4-limebase.2" }
 turso_ext = { path = "extensions/core", version = "=0.8.4" }
 turso_macros = { path = "macros", version = "=0.8.4" }
 turso_parser = { path = "sqlite/parser", version = "=0.8.4" }

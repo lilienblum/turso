@@ -1,7 +1,7 @@
 [package]
 name = "limebase-turso-sdk-kit"
 description = "Low-level C ABI for building Turso language bindings. For Rust applications, use the `turso` crate instead."
-version = "0.8.4-limebase.1"
+version = "0.8.4-limebase.2"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
