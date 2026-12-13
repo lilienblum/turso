@@ -514,6 +514,10 @@ pub struct Connection {
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
     pub(super) query_timeout_ms: AtomicU64,
+    pub(crate) max_value_bytes: AtomicU64,
+    pub(crate) max_row_bytes: AtomicU64,
+    pub(crate) max_returning_bytes: AtomicU64,
+
     /// True when sqlite3_interrupt()-style cancellation is pending for active root statements.
     pub(super) interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
@@ -4831,6 +4835,20 @@ impl Connection {
             BusyHandler::Timeout(d) => *d,
             _ => Duration::ZERO,
         }
+    }
+
+    pub fn set_sql_limits(&self, value: usize, row: usize, returning: usize) {
+        self.max_value_bytes.store(
+            value.min(crate::Value::MAX_BLOB_LENGTH as usize) as u64,
+            Ordering::Relaxed,
+        );
+        self.max_row_bytes.store(row as u64, Ordering::Relaxed);
+        self.max_returning_bytes
+            .store(returning as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn value_limit(&self) -> usize {
+        self.max_value_bytes.load(Ordering::Relaxed) as usize
     }
 
     /// Sets the maximum duration a statement is allowed to run.

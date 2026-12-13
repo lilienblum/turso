@@ -3579,12 +3579,25 @@ pub fn op_blob_write(
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
 pub fn op_result_row(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
+    let mut bytes = 0u64;
+    for reg in &state.registers[*start_reg..*start_reg + *count] {
+        let value = reg.get_value();
+        super::value::check_length(value.payload_bytes())?;
+        bytes += match value {
+            Value::Numeric(_) => 8,
+            Value::Null => 1,
+            _ => value.payload_bytes() as u64,
+        };
+    }
+    if bytes > program.connection.max_row_bytes.load(Ordering::Relaxed) {
+        return Err(LimboError::TooBig.into());
+    }
     let row = Row {
         values: &state.registers[*start_reg] as *const Register,
         count: *count,
@@ -5102,7 +5115,14 @@ pub fn op_transaction_inner(
                 *state.active_op_state.transaction() = OpTransactionState::BeginStatement;
             }
             OpTransactionState::BeginStatement => {
-                let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
+                let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed)
+                    || (statement_writes_db
+                        && !program.connection.is_nested_stmt()
+                        && program
+                            .connection
+                            .max_returning_bytes
+                            .load(Ordering::Relaxed)
+                            != u64::MAX);
                 let auto_commit = program.connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
                 if needs_stmt_journal {
@@ -6087,6 +6107,7 @@ pub fn op_string8(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(String8 { value, dest }, insn);
+    super::value::check_length(value.len())?;
     state.registers[*dest].set_text(Text::new(value.clone()))?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -6099,6 +6120,7 @@ pub fn op_blob(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Blob { value, dest }, insn);
+    super::value::check_length(value.len())?;
     state.registers[*dest].set_blob(value.clone())?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -7678,6 +7700,9 @@ fn update_agg_payload(
                     "JsonGroupObject: payload[0] is not a blob".to_string(),
                 ));
             };
+            super::value::check_length(
+                vec.len() + usize::from(vec.is_empty()) + key_vec.len() + val_vec.len(),
+            )?;
             vec.try_reserve(usize::from(vec.is_empty()) + key_vec.len() + val_vec.len())?;
             if vec.is_empty() {
                 // bits for obj header
@@ -7728,6 +7753,7 @@ fn update_agg_payload(
                     "JsonGroupArray: payload[0] is not a blob".to_string(),
                 ));
             };
+            super::value::check_length(vec.len() + usize::from(vec.is_empty()) + data.len())?;
             vec.try_reserve(usize::from(vec.is_empty()) + data.len())?;
             if vec.is_empty() {
                 vec.push(11); // bits for array header
@@ -10143,12 +10169,12 @@ pub fn op_function(
             ScalarFunc::Concat => {
                 let reg_values = &state.registers[*start_reg..*start_reg + arg_count];
                 let result =
-                    Value::exec_concat_strings(reg_values.iter().map(|reg| reg.get_value()));
+                    Value::exec_concat_strings(reg_values.iter().map(|reg| reg.get_value()))?;
                 state.registers[*dest].set_value(result);
             }
             ScalarFunc::ConcatWs => {
                 let reg_values = &state.registers[*start_reg..*start_reg + arg_count];
-                let result = Value::exec_concat_ws(reg_values.iter().map(|reg| reg.get_value()));
+                let result = Value::exec_concat_ws(reg_values.iter().map(|reg| reg.get_value()))?;
                 state.registers[*dest].set_value(result);
             }
             ScalarFunc::Glob => {
@@ -10379,8 +10405,14 @@ pub fn op_function(
                     ScalarFunc::Typeof => Some(reg_value.exec_typeof()),
                     ScalarFunc::Unicode => Some(reg_value.exec_unicode()),
                     ScalarFunc::Unistr => Some(reg_value.exec_unistr()?),
-                    ScalarFunc::Quote => Some(reg_value.exec_quote()),
-                    ScalarFunc::UnistrQuote => Some(reg_value.exec_unistr_quote()),
+                    ScalarFunc::Quote => {
+                        reg_value.check_quote(false)?;
+                        Some(reg_value.exec_quote())
+                    }
+                    ScalarFunc::UnistrQuote => {
+                        reg_value.check_quote(true)?;
+                        Some(reg_value.exec_unistr_quote())
+                    }
                     ScalarFunc::RandomBlob => {
                         Some(reg_value.exec_randomblob(|dest| pager.io.fill_bytes(dest))?)
                     }
@@ -10398,6 +10430,7 @@ pub fn op_function(
             }
             ScalarFunc::Hex => {
                 let reg_value = state.registers[*start_reg].borrow_mut();
+                super::value::check_length(reg_value.get_value().payload_bytes() * 2)?;
                 let result = reg_value.get_value().exec_hex();
                 state.registers[*dest].set_value(result);
             }
@@ -12279,6 +12312,9 @@ pub fn op_function(
             unreachable!("Window functions should not be handled here")
         }
     }
+    if let Register::Value(value) = &state.registers[*dest] {
+        super::value::check_length(value.payload_bytes())?;
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -12518,6 +12554,22 @@ pub fn op_insert(
     loop {
         match state.active_op_state.insert().sub_state {
             OpInsertSubState::MaybeCaptureRecord => {
+                if flag.has(InsertFlags::RETURNING) {
+                    let Register::Record(record) = &state.registers[*record_reg] else {
+                        unreachable!("RETURNING buffers a packed record");
+                    };
+                    state.returning_bytes = state
+                        .returning_bytes
+                        .saturating_add(record.get_payload().len() as u64);
+                    if state.returning_bytes
+                        > program
+                            .connection
+                            .max_returning_bytes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(LimboError::TooBig.into());
+                    }
+                }
                 let has_dependent_views = {
                     let schema = program.connection.schema.read();
                     !schema
@@ -16848,7 +16900,10 @@ pub fn op_cast(
 ) -> InsnResult {
     load_insn!(Cast { reg, affinity }, insn);
 
-    let value = state.registers[*reg].get_value().clone();
+    let value = state.registers[*reg].get_value();
+    if matches!(affinity, Affinity::Text) {
+        value.check_text_cast()?;
+    }
     let result = match affinity {
         Affinity::Blob | Affinity::None => value.exec_cast("BLOB"),
         Affinity::Text => value.exec_cast("TEXT"),
@@ -16857,6 +16912,7 @@ pub fn op_cast(
         Affinity::Real => value.exec_cast("REAL"),
     }?;
 
+    super::value::check_length(result.payload_bytes())?;
     state.registers[*reg].set_value(result);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

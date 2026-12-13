@@ -131,6 +131,18 @@ pub fn translate(
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
 
     match stmt {
+        ast::Stmt::Pragma { name, body }
+            if name.name.as_str().eq_ignore_ascii_case("foreign_key_check") =>
+        {
+            if name
+                .db_name
+                .is_some_and(|db| !db.as_str().eq_ignore_ascii_case("main"))
+            {
+                bail_parse_error!("foreign_key_check only supports the main database");
+            }
+            let check = pragma::foreign_key_check(schema, body)?;
+            translate_inner(check, &mut resolver, &mut program, &connection, input)?;
+        }
         // There can be no nesting with pragma, so lift it up here
         ast::Stmt::Pragma { name, body } => {
             pragma::translate_pragma(

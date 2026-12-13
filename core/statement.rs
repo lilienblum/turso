@@ -586,6 +586,7 @@ impl Statement {
                 return Ok(result);
             }
         }
+        let _limit = crate::vdbe::value::ValueLimit::enter(self.program.connection.value_limit());
         let res = match self.query_mode {
             QueryMode::Normal => {
                 match self
@@ -1439,6 +1440,9 @@ impl Statement {
     }
 
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        if value.payload_bytes() > self.program.connection.value_limit() {
+            return Err(LimboError::TooBig);
+        }
         self.state.bind_at(index, value)?;
         Ok(())
     }

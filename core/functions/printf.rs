@@ -104,15 +104,15 @@ fn parse_format_spec(
             flags.left_justify = true;
             // SQLite: width = width >= -2147483647 ? -width : 0
             if w > i32::MIN {
-                Some(((-w) as usize).min(MAX_WIDTH))
+                Some((-w) as usize)
             } else {
                 Some(0)
             }
         } else {
-            Some((w as usize).min(MAX_WIDTH))
+            Some(w as usize)
         }
     } else {
-        parse_number(chars).map(|w| w.min(MAX_WIDTH))
+        parse_number(chars)
     };
 
     // Precision — SQLite casts * precision to C int (int32), then negates if negative.
@@ -123,9 +123,9 @@ fn parse_format_spec(
             chars.next();
             let p = get_arg_i64(values, args_index) as i32;
             let p = if p < 0 { p.wrapping_neg() } else { p };
-            Some((p.max(0) as usize).min(MAX_WIDTH))
+            Some(p.max(0) as usize)
         } else {
-            Some(parse_number(chars).unwrap_or(0).min(MAX_WIDTH))
+            Some(parse_number(chars).unwrap_or(0))
         }
     } else {
         None
@@ -220,13 +220,40 @@ fn insert_commas(digits: &str) -> String {
     result
 }
 
+#[derive(Default)]
+struct Output {
+    text: String,
+    full: bool,
+}
+
+impl Output {
+    fn push(&mut self, c: char) {
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+
+    fn push_str(&mut self, part: &str) {
+        if crate::vdbe::value::check_length(self.text.len() + part.len()).is_err() {
+            self.full = true;
+        } else if !self.full {
+            self.text.push_str(part);
+        }
+    }
+
+    fn check(&self) -> crate::Result<()> {
+        if self.full {
+            return Err(crate::LimboError::TooBig);
+        }
+        Ok(())
+    }
+}
+
 /// Apply width padding to content. `sign_prefix` is prepended before content
 /// and is part of the total width calculation.
 /// `zero_overrides_left`: when true, the `0` flag takes priority over `-` (SQLite
 /// integer specifiers %d/%u/%x/%o). For float specifiers, pass false so that `-`
 /// overrides `0` per standard C behavior.
 fn apply_width(
-    output: &mut String,
+    output: &mut Output,
     sign_prefix: &str,
     content: &str,
     width: Option<usize>,
@@ -652,7 +679,7 @@ fn limit_significant_digits(s: &str, max_sig: usize) -> String {
 /// Infinity (non-zero_pad): "Inf"/"-Inf"/"+Inf"
 /// Infinity with zero_pad is NOT handled here — it falls through to normal
 /// formatting where fp_decode returns digits=[9], dp=1000 (sqlite3.c:32502-32505).
-fn format_special_float(output: &mut String, f: f64, spec: &FormatSpec) {
+fn format_special_float(output: &mut Output, f: f64, spec: &FormatSpec) {
     // Width padding uses spaces only (SQLite breaks out before zero-pad code).
     let mut space_flags = spec.flags.clone();
     space_flags.zero_pad = false;
@@ -670,7 +697,7 @@ fn format_special_float(output: &mut String, f: f64, spec: &FormatSpec) {
 
 // ── Per-specifier formatters ────────────────────────────────────
 
-fn format_signed_int(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_signed_int(output: &mut Output, value: &Value, spec: &FormatSpec) {
     let i = coerce_to_i64(value);
     let negative = i < 0;
     let digits = i.unsigned_abs().to_string();
@@ -698,7 +725,7 @@ fn format_signed_int(output: &mut String, value: &Value, spec: &FormatSpec) {
     }
 }
 
-fn format_unsigned_int(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_unsigned_int(output: &mut Output, value: &Value, spec: &FormatSpec) {
     let i = coerce_to_i64(value);
     let u = i as u64;
     let digits = u.to_string();
@@ -722,7 +749,7 @@ fn format_unsigned_int(output: &mut String, value: &Value, spec: &FormatSpec) {
     }
 }
 
-fn format_hex(output: &mut String, value: &Value, spec: &FormatSpec, uppercase: bool) {
+fn format_hex(output: &mut Output, value: &Value, spec: &FormatSpec, uppercase: bool) {
     let i = coerce_to_i64(value);
     let u = i as u64;
     let digits = if uppercase {
@@ -761,7 +788,7 @@ fn format_hex(output: &mut String, value: &Value, spec: &FormatSpec, uppercase: 
     }
 }
 
-fn format_octal(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_octal(output: &mut Output, value: &Value, spec: &FormatSpec) {
     let i = coerce_to_i64(value);
     let u = i as u64;
     let digits = format!("{u:o}");
@@ -792,7 +819,7 @@ fn format_octal(output: &mut String, value: &Value, spec: &FormatSpec) {
     }
 }
 
-fn format_float_decimal(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_float_decimal(output: &mut Output, value: &Value, spec: &FormatSpec) {
     let f = coerce_to_f64(value);
 
     // SQLite source (sqlite3.c:32497-32518): special float handling.
@@ -861,7 +888,7 @@ fn format_float_decimal(output: &mut String, value: &Value, spec: &FormatSpec) {
     apply_width(output, prefix, &content, spec.width, &spec.flags, false);
 }
 
-fn format_exponential(output: &mut String, value: &Value, spec: &FormatSpec, uppercase: bool) {
+fn format_exponential(output: &mut Output, value: &Value, spec: &FormatSpec, uppercase: bool) {
     let f = coerce_to_f64(value);
 
     if f.is_nan() || (f.is_infinite() && !spec.flags.zero_pad) {
@@ -872,7 +899,7 @@ fn format_exponential(output: &mut String, value: &Value, spec: &FormatSpec, upp
     format_exponential_inner(output, f, spec, uppercase);
 }
 
-fn format_exponential_inner(output: &mut String, f: f64, spec: &FormatSpec, uppercase: bool) {
+fn format_exponential_inner(output: &mut Output, f: f64, spec: &FormatSpec, uppercase: bool) {
     let precision = spec.precision.unwrap_or(6).min(1000);
     let negative = f < 0.0;
     let abs_f = f.abs();
@@ -915,7 +942,7 @@ fn format_exponential_inner(output: &mut String, f: f64, spec: &FormatSpec, uppe
     apply_width(output, prefix, &content, spec.width, &spec.flags, false);
 }
 
-fn format_general(output: &mut String, value: &Value, spec: &FormatSpec, uppercase: bool) {
+fn format_general(output: &mut Output, value: &Value, spec: &FormatSpec, uppercase: bool) {
     let f = coerce_to_f64(value);
 
     if f.is_nan() || (f.is_infinite() && !spec.flags.zero_pad) {
@@ -926,7 +953,7 @@ fn format_general(output: &mut String, value: &Value, spec: &FormatSpec, upperca
     format_general_inner(output, f, spec, uppercase);
 }
 
-fn format_general_inner(output: &mut String, f: f64, spec: &FormatSpec, uppercase: bool) {
+fn format_general_inner(output: &mut Output, f: f64, spec: &FormatSpec, uppercase: bool) {
     // SQLite: if precision == 0, set to 1 (line 32491)
     let precision = spec.precision.unwrap_or(6).clamp(1, 1000);
     let negative = f < 0.0;
@@ -1050,7 +1077,7 @@ fn format_general_inner(output: &mut String, f: f64, spec: &FormatSpec, uppercas
     apply_width(output, prefix, &content, spec.width, &spec.flags, false);
 }
 
-fn format_string(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_string(output: &mut Output, value: &Value, spec: &FormatSpec) {
     // For blobs, truncate at first NUL byte (SQLite behavior)
     let s = match value {
         Value::Blob(b) => {
@@ -1067,7 +1094,7 @@ fn format_string(output: &mut String, value: &Value, spec: &FormatSpec) {
     apply_width(output, "", truncated, spec.width, &flags, false);
 }
 
-fn format_char(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_char(output: &mut Output, value: &Value, spec: &FormatSpec) {
     // In SQLite SQL context, %c takes the first character of the string representation
     let c = match value {
         Value::Text(t) => t.value.chars().next().unwrap_or('\0'),
@@ -1084,6 +1111,10 @@ fn format_char(output: &mut String, value: &Value, spec: &FormatSpec) {
 
     // Precision on %c repeats the character that many times (default 1)
     let repeat = spec.precision.unwrap_or(1).max(1);
+    if crate::vdbe::value::check_length(output.text.len() + repeat * c.len_utf8()).is_err() {
+        output.full = true;
+        return;
+    }
     let s: String = repeat_n(c, repeat).collect();
 
     // Zero-pad flag is ignored for char specifiers
@@ -1107,7 +1138,7 @@ fn escape_control_chars(s: &str) -> String {
     result
 }
 
-fn format_sql_quote(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_sql_quote(output: &mut Output, value: &Value, spec: &FormatSpec) {
     // %q: double single quotes; NULL → (NULL). Supports width/precision.
     // %#q: also escape control characters as \uXXXX.
     let mut flags = spec.flags.clone();
@@ -1129,7 +1160,7 @@ fn format_sql_quote(output: &mut String, value: &Value, spec: &FormatSpec) {
     }
 }
 
-fn format_sql_quote_wrap(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_sql_quote_wrap(output: &mut Output, value: &Value, spec: &FormatSpec) {
     // %Q: like %q but wrapped in quotes; NULL → unquoted NULL. Supports width/precision.
     // %#Q: also escape control characters as \uXXXX.
     let mut flags = spec.flags.clone();
@@ -1172,7 +1203,7 @@ fn format_sql_quote_wrap(output: &mut String, value: &Value, spec: &FormatSpec) 
     }
 }
 
-fn format_sql_identifier(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_sql_identifier(output: &mut Output, value: &Value, spec: &FormatSpec) {
     // %w: double double-quotes (no wrapping quotes in SQL context); NULL → (NULL).
     let mut flags = spec.flags.clone();
     flags.zero_pad = false;
@@ -1190,7 +1221,7 @@ fn format_sql_identifier(output: &mut String, value: &Value, spec: &FormatSpec) 
     }
 }
 
-fn format_ordinal(output: &mut String, value: &Value, spec: &FormatSpec) {
+fn format_ordinal(output: &mut Output, value: &Value, spec: &FormatSpec) {
     // %r: format integer as ordinal (1st, 2nd, 3rd, 4th, ...)
     let i = coerce_to_i64(value);
     let negative = i < 0;
@@ -1363,7 +1394,7 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
         }
     };
 
-    let mut result = String::new();
+    let mut result = Output::default();
     let mut args_index = 0;
     let mut chars = format_str.chars().peekable();
     if format_str.is_empty() {
@@ -1378,6 +1409,7 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
     let mut touched = false;
 
     while let Some(c) = chars.next() {
+        result.check()?;
         if c != '%' {
             touched = true;
             result.push(c);
@@ -1416,6 +1448,14 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
             &null_val
         };
 
+        use crate::vdbe::value::check_length;
+        if spec.width.unwrap_or(0) > MAX_WIDTH || spec.precision.unwrap_or(0) > MAX_WIDTH {
+            return Err(crate::LimboError::TooBig);
+        }
+        check_length(result.text.len() + spec.width.unwrap_or(0))?;
+        if !matches!(spec.spec_type, 's' | 'z' | 'q' | 'Q' | 'w') {
+            check_length(result.text.len() + spec.precision.unwrap_or(0))?;
+        }
         match spec.spec_type {
             'd' | 'i' => format_signed_int(&mut result, arg, &spec),
             'u' => format_unsigned_int(&mut result, arg, &spec),
@@ -1449,7 +1489,8 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
         touched = true;
     }
 
-    Ok(Value::build_text(result))
+    result.check()?;
+    Ok(Value::build_text(result.text))
 }
 
 #[cfg(test)]

@@ -1945,3 +1945,77 @@ fn update_page_size(connection: Arc<crate::Connection>, page_size: u32) -> crate
     connection.reset_page_size(page_size)?;
     Ok(())
 }
+
+pub(super) fn foreign_key_check(
+    schema: &Schema,
+    body: Option<ast::PragmaBody>,
+) -> crate::Result<ast::Stmt> {
+    use crate::util::{escape_sql_string_literal, quote_identifier};
+    let only = match body {
+        None => None,
+        Some(ast::PragmaBody::Call(expr)) => match *expr {
+            Expr::Name(n) | Expr::Id(n) => Some(n.as_str().to_string()),
+            _ => bail_parse_error!("expected a table name for foreign_key_check"),
+        },
+        _ => bail_parse_error!("expected foreign_key_check or foreign_key_check(table)"),
+    };
+    if let Some(name) = &only {
+        if schema.get_btree_table(name).is_none() {
+            bail_parse_error!("no such table: {name}");
+        }
+    }
+    let mut queries = Vec::new();
+    for table in schema.tables.values() {
+        let Some(child) = table.btree() else { continue };
+        if child.foreign_keys.is_empty()
+            || only
+                .as_ref()
+                .is_some_and(|n| !n.eq_ignore_ascii_case(&child.name))
+        {
+            continue;
+        }
+        let mut keys = schema.resolved_fks_for_child(&child.name)?;
+        keys.sort_by_key(|k| std::cmp::Reverse(k.fk.decl_order));
+        for (id, key) in keys.iter().enumerate() {
+            let rowid = if child.has_rowid {
+                let Some(name) = super::planner::ROWID_STRS
+                    .iter()
+                    .find(|n| child.get_column(n).is_none())
+                else {
+                    bail_parse_error!("all rowid names are shadowed on {}", child.name);
+                };
+                format!("c.{name}")
+            } else {
+                "NULL".to_owned()
+            };
+            let mut present = Vec::new();
+            let mut equal = Vec::new();
+            for (from, to) in key.fk.child_columns.iter().zip(key.parent_cols.iter()) {
+                let from = quote_identifier(from);
+                let to = quote_identifier(to);
+                present.push(format!("c.{from} IS NOT NULL"));
+                equal.push(format!("p.{to} = +c.{from}"));
+            }
+            queries.push(format!(
+                "SELECT '{}' AS \"table\", {rowid} AS rowid, '{}' AS parent, {id} AS fkid \
+                 FROM main.{} AS c WHERE {} AND NOT EXISTS (SELECT 1 FROM main.{} AS p WHERE {})",
+                escape_sql_string_literal(&child.name),
+                escape_sql_string_literal(&key.fk.parent_table),
+                quote_identifier(&child.name),
+                present.join(" AND "),
+                quote_identifier(&key.fk.parent_table),
+                equal.join(" AND ")
+            ));
+        }
+    }
+    let sql = if queries.is_empty() {
+        "SELECT NULL AS \"table\", NULL AS rowid, NULL AS parent, NULL AS fkid WHERE 0".to_string()
+    } else {
+        queries.join(" UNION ALL ")
+    };
+    let mut parser = turso_parser::parser::Parser::new(sql.as_bytes());
+    let Some(ast::Cmd::Stmt(stmt @ ast::Stmt::Select(_))) = parser.next_cmd()? else {
+        bail_parse_error!("invalid foreign key check query");
+    };
+    Ok(stmt)
+}

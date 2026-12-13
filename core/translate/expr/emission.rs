@@ -327,7 +327,7 @@ pub(crate) fn emit_returning_results<'a>(
                 cursor: buf.cursor_id,
                 key_reg: eph_rowid_reg,
                 record_reg,
-                flag: InsertFlags::new().is_ephemeral_table_insert(),
+                flag: InsertFlags(InsertFlags::EPHEMERAL_TABLE_INSERT | InsertFlags::RETURNING),
                 table_name: String::new(),
             });
         } else {

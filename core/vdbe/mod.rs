@@ -916,6 +916,7 @@ pub struct ProgramState {
     /// Indicate whether an [Insn::Once] instruction at a given program counter position has already been executed, well, once.
     once: SmallVec<[u32; 4]>,
     pub execution_state: ProgramExecutionState,
+    returning_bytes: u64,
     /// Per-execution statement deadline derived from the connection query timeout.
     /// `None` means no timeout.
     pub query_deadline: Option<crate::MonotonicInstant>,
@@ -1073,6 +1074,7 @@ impl ProgramState {
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
+            returning_bytes: 0,
             query_deadline: None,
             explicit_checkpoint_guard: None,
             parameters: Vec::new(),
@@ -1226,6 +1228,7 @@ impl ProgramState {
         self.ended_coroutine.clear();
         self.once.clear();
         self.execution_state = ProgramExecutionState::Init;
+        self.returning_bytes = 0;
         self.query_deadline = None;
         self.explicit_checkpoint_guard = None;
         #[cfg(feature = "json")]
@@ -3456,6 +3459,7 @@ impl Program {
             match err {
                 // Transaction errors, e.g. trying to start a nested transaction, do not cause a rollback.
                 Some(LimboError::TxError(_)) => {}
+                Some(LimboError::TooBig) if self.is_readonly() && inside_explicit_transaction => {}
                 // Table locked errors, e.g. trying to checkpoint in an interactive transaction, do not cause a rollback.
                 Some(LimboError::TableLocked) => {}
                 // Busy errors do not cause a rollback.
@@ -4080,6 +4084,7 @@ fn decode_serial_type_into_register(
         // BLOB (n >= 12 && n & 1 == 0)
         n if n >= 12 && n & 1 == 0 => crate::with_value_blob_allocation_site!(RecordDecode, {
             let content_size = ((n - 12) / 2) as usize;
+            value::check_length(content_size)?;
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Blob value".into()));
             }
@@ -4095,6 +4100,7 @@ fn decode_serial_type_into_register(
         // TEXT (n >= 13 && n & 1 == 1)
         n if n >= 13 && n & 1 == 1 => {
             let content_size = ((n - 13) / 2) as usize;
+            value::check_length(content_size)?;
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Text value".into()));
             }

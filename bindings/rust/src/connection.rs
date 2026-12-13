@@ -548,6 +548,17 @@ impl Connection {
         Ok(conn.get_auto_commit())
     }
 
+    pub fn set_query_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+        self.get_inner_connection()?.set_query_timeout(timeout);
+        Ok(())
+    }
+
+    pub fn set_sql_limits(&self, value: usize, row: usize, returning: usize) -> Result<()> {
+        self.get_inner_connection()?
+            .set_sql_limits(value, row, returning);
+        Ok(())
+    }
+
     /// Sets maximum total accumuated timeout. If the duration is None or Zero, we unset the busy handler for this Connection
     ///
     /// This api defers slighty from: https://www.sqlite.org/c3ref/busy_timeout.html

@@ -2,12 +2,80 @@
 use crate::types::TextSubtype;
 use crate::{
     function::MathFunc,
-    numeric::{format_float, format_float_for_quote, NullableInteger, Numeric},
+    numeric::{format_float_for_quote, NullableInteger, Numeric},
     translate::collate::CollationSeq,
     types::{compare_immutable_single, AsValueRef, SeekOp},
     vdbe::affinity::{real_to_i64, Affinity},
     LimboError, Result, Value,
 };
+
+thread_local! {
+    static VALUE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(Value::MAX_BLOB_LENGTH as usize) };
+}
+
+pub(crate) struct ValueLimit(usize);
+
+impl ValueLimit {
+    pub(crate) fn enter(bytes: usize) -> Self {
+        Self(VALUE_LIMIT.replace(bytes))
+    }
+}
+
+impl Drop for ValueLimit {
+    fn drop(&mut self) {
+        VALUE_LIMIT.set(self.0);
+    }
+}
+
+#[inline]
+pub(crate) fn check_length(bytes: usize) -> Result<()> {
+    if bytes > VALUE_LIMIT.get() {
+        return Err(LimboError::TooBig);
+    }
+    Ok(())
+}
+
+impl Value {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Text(t) => t.as_str().len(),
+            Self::Blob(b) => b.len(),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn check_text_cast(&self) -> Result<()> {
+        if let Self::Blob(b) = self {
+            let mut bytes = 0;
+            for chunk in b.utf8_chunks() {
+                bytes += chunk.valid().len() + 3 * usize::from(!chunk.invalid().is_empty());
+                check_length(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_quote(&self, unistr: bool) -> Result<()> {
+        match self {
+            Self::Blob(b) => check_length(3 + 2 * b.len()),
+            Self::Text(t) => {
+                let s = t.as_str().split('\0').next().unwrap();
+                let escape = unistr && s.bytes().any(|b| b < 32);
+                let mut len = if escape { "unistr('')".len() } else { 2 };
+                for b in s.bytes() {
+                    len += match b {
+                        1..=31 if escape => 6,
+                        b'\\' if escape => 2,
+                        b'\'' => 2,
+                        _ => 1,
+                    };
+                }
+                check_length(len)
+            }
+            _ => Ok(()),
+        }
+    }
+}
 
 // we use math functions from Rust stdlib in order to be as portable as possible for the production version of the tursodb
 #[cfg(not(test))]
@@ -354,7 +422,7 @@ impl Value {
         }
         .max(1);
 
-        if length > Self::MAX_BLOB_LENGTH {
+        if length > VALUE_LIMIT.get() as i64 {
             return Err(LimboError::TooBig);
         }
 
@@ -957,7 +1025,7 @@ impl Value {
         }
         .max(0);
 
-        if length > Self::MAX_BLOB_LENGTH {
+        if length > VALUE_LIMIT.get() as i64 {
             return Err(LimboError::TooBig);
         }
 
@@ -1055,11 +1123,7 @@ impl Value {
         })
     }
 
-    pub fn exec_replace(
-        source: &Value,
-        pattern: &Value,
-        replacement: &Value,
-    ) -> std::result::Result<Value, crate::alloc::TryReserveError> {
+    pub fn exec_replace(source: &Value, pattern: &Value, replacement: &Value) -> Result<Value> {
         // The replace(X,Y,Z) function returns a string formed by substituting string Z for every occurrence of
         // string Y in string X. The BINARY collating sequence is used for comparisons. If Y is an empty string
         // then return X unchanged. If Z is not initially a string, it is cast to a UTF-8 string prior to processing.
@@ -1072,6 +1136,9 @@ impl Value {
             return Ok(Value::Null);
         }
 
+        source.check_text_cast()?;
+        pattern.check_text_cast()?;
+        replacement.check_text_cast()?;
         let source = source.exec_cast("TEXT")?;
         let pattern = pattern.exec_cast("TEXT")?;
         let replacement = replacement.exec_cast("TEXT")?;
@@ -1083,6 +1150,16 @@ impl Value {
                     return Ok(Value::Text(source.clone()));
                 }
 
+                if replacement.as_str().len() > pattern.as_str().len() {
+                    let extra = replacement.as_str().len() - pattern.as_str().len();
+                    let count = source.as_str().matches(pattern.as_str()).count();
+                    check_length(
+                        source
+                            .as_str()
+                            .len()
+                            .saturating_add(extra.saturating_mul(count)),
+                    )?;
+                }
                 let result = source
                     .as_str()
                     .replace(pattern.as_str(), replacement.as_str());
@@ -1261,11 +1338,9 @@ impl Value {
     }
 
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
-    pub fn exec_concat(
-        &self,
-        rhs: &Value,
-    ) -> std::result::Result<Value, crate::alloc::TryReserveError> {
+    pub fn exec_concat(&self, rhs: &Value) -> Result<Value> {
         if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
+            check_length(lhs.len() + rhs.len())?;
             let mut blob =
                 <crate::ValueBlob as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(
                     lhs.len() + rhs.len(),
@@ -1275,6 +1350,8 @@ impl Value {
             return Ok(Value::Blob(blob));
         }
 
+        self.check_text_cast()?;
+        rhs.check_text_cast()?;
         let Some(lhs) = self.cast_text_ref() else {
             return Ok(Value::Null);
         };
@@ -1283,6 +1360,7 @@ impl Value {
             return Ok(Value::Null);
         };
 
+        check_length(lhs.len() + rhs.len())?;
         let mut joined = String::with_capacity(lhs.len() + rhs.len());
         joined.push_str(&lhs);
         joined.push_str(&rhs);
@@ -1436,10 +1514,7 @@ impl Value {
 
     /// Fallibly concatenate another value onto this Text value, converting it to a string.
     /// Panics if self is not a Text value.
-    pub fn exec_group_concat(
-        &mut self,
-        other: &Value,
-    ) -> std::result::Result<(), crate::alloc::TryReserveError> {
+    pub fn exec_group_concat(&mut self, other: &Value) -> Result<()> {
         let Value::Text(text) = self else {
             panic!("group_concat accumulator must be a Text value");
         };
@@ -1458,11 +1533,14 @@ impl Value {
         };
         match other {
             Value::Text(text) => {
+                check_length(acc.len() + text.as_str().len())?;
                 acc.try_reserve(text.as_str().len())?;
                 acc.push_str(text.as_str());
             }
             other => {
+                other.check_text_cast()?;
                 let rendered = other.to_string();
+                check_length(acc.len() + rendered.len())?;
                 acc.try_reserve(rendered.len())?;
                 acc.push_str(&rendered);
             }
@@ -1470,40 +1548,36 @@ impl Value {
         Ok(())
     }
 
-    pub fn exec_concat_strings<'a, T: Iterator<Item = &'a Self>>(registers: T) -> Self {
+    pub fn exec_concat_strings<'a>(registers: impl Iterator<Item = &'a Self>) -> Result<Self> {
         let mut result = String::new();
         for val in registers {
-            match val {
-                Value::Null => continue,
-                Value::Text(s) => result.push_str(s.as_str()),
-                Value::Blob(b) => result.push_str(&String::from_utf8_lossy(b)),
-                Value::Numeric(Numeric::Integer(i)) => result.push_str(&i.to_string()),
-                Value::Numeric(Numeric::Float(f)) => result.push_str(&format_float(f64::from(*f))),
+            val.check_text_cast()?;
+            if let Some(part) = val.cast_text_ref() {
+                check_length(result.len() + part.len())?;
+                result.push_str(&part);
             }
         }
-        Value::build_text(result)
+        Ok(Value::build_text(result))
     }
 
-    pub fn exec_concat_ws<'a, T: ExactSizeIterator<Item = &'a Self>>(mut registers: T) -> Self {
-        if registers.len() == 0 {
-            return Value::Null;
-        }
-
-        let separator = match registers
-            .next()
-            .expect("registers should have at least one element after length check")
-        {
-            Value::Null | Value::Blob(_) => return Value::Null,
-            v => format!("{v}"),
+    pub fn exec_concat_ws<'a>(mut registers: impl Iterator<Item = &'a Self>) -> Result<Self> {
+        let Some(separator @ (Value::Text(_) | Value::Numeric(_))) = registers.next() else {
+            return Ok(Value::Null);
         };
-
-        let parts = registers.filter_map(|val| match val {
-            Value::Text(_) | Value::Numeric(_) => Some(format!("{val}")),
-            _ => None,
-        });
-
-        let result = parts.collect::<Vec<_>>().join(&separator);
-        Value::build_text(result)
+        let separator = separator.to_string();
+        let mut result = String::new();
+        let mut first = true;
+        for val in registers.filter(|v| matches!(v, Value::Text(_) | Value::Numeric(_))) {
+            let part = val.cast_text_ref().unwrap();
+            if !first {
+                check_length(result.len() + separator.len())?;
+                result.push_str(&separator);
+            }
+            check_length(result.len() + part.len())?;
+            result.push_str(&part);
+            first = false;
+        }
+        Ok(Value::build_text(result))
     }
 
     pub fn exec_char<'a, T: Iterator<Item = &'a Self>>(values: T) -> Self {
@@ -1839,7 +1913,7 @@ mod tests {
         Value::from_slice(bytes).expect(crate::alloc::ALLOC_ERR_MSG)
     }
 
-    fn allocated(result: std::result::Result<Value, crate::alloc::TryReserveError>) -> Value {
+    fn allocated(result: std::result::Result<Value, impl std::fmt::Debug>) -> Value {
         result.expect(crate::alloc::ALLOC_ERR_MSG)
     }
 
@@ -2992,6 +3066,15 @@ mod tests {
             }
             _ => panic!("exec_random did not return an Integer variant"),
         }
+    }
+
+    #[test]
+    fn size_limit_precedes_random_fill() {
+        let _limit = super::ValueLimit::enter(64);
+        assert!(matches!(
+            Value::from_i64(65).exec_randomblob(|_| panic!("oversized allocation")),
+            Err(crate::LimboError::TooBig)
+        ));
     }
 
     #[test]
