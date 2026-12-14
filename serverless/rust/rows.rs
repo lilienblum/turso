@@ -30,6 +30,12 @@ impl Rows {
         self
     }
 
+    /// Serverless buffers the result before returning it, so time spent
+    /// consuming rows already has no effect on the query timeout.
+    pub fn pause_timeout_between_rows(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Fetch the next row of this result set.
     pub async fn next(&mut self) -> Result<Option<Row>> {
         let row = self.rows.pop_front();
