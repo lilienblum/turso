@@ -85,3 +85,36 @@ fn encrypted(path: &Path) -> Result<Builder> {
             hexkey: "3f".repeat(32),
         }))
 }
+
+#[tokio::test]
+async fn async_writer_stages_receipts_in_its_own_transaction() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = local::open_for_replication(encrypted(&temp.path().join("writer.db"))?).await?;
+    let writer = db.connect()?;
+    let reader = db.connect()?;
+    writer
+        .execute("CREATE TABLE orders(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    for commit in [false, true] {
+        writer.execute("BEGIN CONCURRENT", ()).await?;
+        writer.execute("INSERT INTO orders VALUES (1)", ()).await?;
+        let rows = writer.query("SELECT id FROM orders", ()).await?;
+        assert!(matches!(
+            writer.stage_mvcc_commit_receipt(1, [7; 16]),
+            Err(turso::Error::Misuse(_))
+        ));
+        drop(rows);
+        writer.stage_mvcc_commit_receipt(1, [7; 16])?;
+        assert_eq!(reader.mvcc_commit_receipt(1)?, None);
+        writer
+            .execute(if commit { "COMMIT" } else { "ROLLBACK" }, ())
+            .await?;
+        assert_eq!(
+            reader.latest_mvcc_commit_receipt()?,
+            commit.then_some((1, [7; 16]))
+        );
+        let mut rows = reader.query("SELECT id FROM orders", ()).await?;
+        assert_eq!(rows.next().await?.is_some(), commit);
+    }
+    Ok(())
+}
