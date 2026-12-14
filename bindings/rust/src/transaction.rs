@@ -1,4 +1,4 @@
-use std::{ops::Deref, sync::atomic::Ordering};
+use std::ops::Deref;
 
 use crate::{Connection, Result, Statement};
 
@@ -40,7 +40,8 @@ pub enum DropBehavior {
     /// Roll back the changes. This is the default.
     Rollback,
 
-    /// Commit the changes.
+    /// Commit the changes. If a constraint or stale snapshot prevents the
+    /// commit, roll back and report the commit error on the next access.
     Commit,
 
     /// Do not commit or roll back changes - this will leave the transaction or
@@ -101,6 +102,7 @@ impl From<u8> for DropBehavior {
 pub struct Transaction<'conn> {
     conn: &'conn Connection,
     drop_behavior: DropBehavior,
+    begins: u64,
     in_progress: bool,
 }
 
@@ -128,13 +130,14 @@ impl Transaction<'_> {
         conn: &Connection,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        conn.execute(behavior.begin_sql(), ())
-            .await
-            .map(move |_| Transaction {
-                conn,
-                drop_behavior: DropBehavior::Rollback,
-                in_progress: true,
-            })
+        conn.transaction_control(behavior.begin_sql(), None).await?;
+        let begins = conn.note_transaction_begin();
+        Ok(Transaction {
+            begins,
+            conn,
+            drop_behavior: DropBehavior::Rollback,
+            in_progress: true,
+        })
     }
 
     // Use the Connection to Prepare a statement.
@@ -168,7 +171,13 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _commit(&mut self) -> Result<()> {
-        self.conn.execute("COMMIT", ()).await?;
+        // SQL on the connection can end this transaction and start another one.
+        // Commit what is open, as SQL and rusqlite do, but never a transaction
+        // that another live handle started.
+        let target = self.conn.transaction_target(self.begins)?;
+        self.conn
+            .transaction_control("COMMIT", Some(target))
+            .await?;
         self.in_progress = false;
         Ok(())
     }
@@ -181,7 +190,10 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _rollback(&mut self) -> Result<()> {
-        self.conn.execute("ROLLBACK", ()).await?;
+        let target = self.conn.transaction_target(self.begins)?;
+        self.conn
+            .transaction_control("ROLLBACK", Some(target))
+            .await?;
         self.in_progress = false;
         Ok(())
     }
@@ -199,6 +211,7 @@ impl Transaction<'_> {
     #[inline]
     async fn _finish(&mut self) -> Result<()> {
         if self.conn.is_autocommit()? {
+            self.in_progress = false;
             return Ok(());
         }
         match self.drop_behavior() {
@@ -230,12 +243,7 @@ impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.in_progress {
             self.conn
-                .dangling_tx
-                .store(self.drop_behavior(), Ordering::SeqCst);
-        } else {
-            self.conn
-                .dangling_tx
-                .store(DropBehavior::Ignore, Ordering::SeqCst);
+                .defer_transaction(self.begins, self.drop_behavior());
         }
     }
 }
@@ -286,7 +294,6 @@ impl Connection {
         &mut self,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        self.maybe_handle_dangling_tx().await?;
         Transaction::new(self, behavior).await
     }
 
