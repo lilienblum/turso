@@ -765,8 +765,10 @@ impl LogicalLog {
             .expect("log header must be set before writing");
         if header.version == LOG_VERSION_V2 {
             if is_first_write {
+                if portable_changes_enabled {
+                    self.confirmed_prefix = None;
+                }
                 header.version = LOG_VERSION;
-                self.confirmed_prefix = None;
             } else if portable_changes_enabled {
                 return Err(LimboError::InternalError(
                     "portable logical changes require logical log header upgrade before append"
