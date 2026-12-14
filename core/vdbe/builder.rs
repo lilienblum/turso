@@ -859,7 +859,7 @@ impl ProgramBuilder {
             ast::ParameterKind::Numbered => {
                 self.parameters.push_numbered(index);
             }
-            ast::ParameterKind::Anonymous => {
+            ast::ParameterKind::Anonymous | ast::ParameterKind::Declared(_) => {
                 self.parameters.push_index(index);
             }
             ast::ParameterKind::CallerColumn { .. } => {
@@ -1228,10 +1228,12 @@ impl ProgramBuilder {
     }
 
     /// Record that code emitted into this program may raise an ABORT: a call
-    /// to a trigger subprogram whose body may abort. `emit_insn` records the
-    /// halts that raise an error by itself (see [`Self::halt_may_abort`]).
-    /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
-    /// these, which set the flag on the top-level statement.
+    /// to a trigger subprogram whose body may abort, or a function such as
+    /// `nextval()` that compiles to custom bytecode instead of `Insn::Function`.
+    /// `emit_insn` records the halts that raise an error by itself (see
+    /// [`Self::halt_may_abort`]). Mirrors the sqlite3MayAbort() calls that
+    /// SQLite makes while it codes these, which set the flag on the top-level
+    /// statement.
     pub const fn mark_may_abort(&mut self) {
         self.emitted_abort = true;
     }

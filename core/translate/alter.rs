@@ -44,7 +44,10 @@ use crate::{
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
-    util::{normalize_ident, parse_numeric_literal, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::{
+        normalize_ident, parse_negated_numeric_literal, parse_numeric_literal,
+        PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    },
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
@@ -193,7 +196,7 @@ pub(crate) fn eval_constant_default_value(expr: &ast::Expr) -> Result<Value> {
                 (op, inner.as_ref())
             {
                 if !text.starts_with("0x") && !text.starts_with("0X") {
-                    return parse_numeric_literal(&format!("-{text}"));
+                    return parse_negated_numeric_literal(text);
                 }
             }
             let value = eval_constant_default_value(inner)?;
@@ -1987,6 +1990,9 @@ fn translate_add_constraint(
     let database_id = namespace.database_id;
     let mut automatic_index = None;
     let mut automatic_index_data = None;
+    // The position in `btree.unique_sets` of the set of a new UNIQUE
+    // constraint.
+    let mut new_set_position = None;
     match &constraint.constraint {
         ast::TableConstraint::Unique { .. } => {
             let set = UniqueSet::from_table_constraint(&constraint)?;
@@ -1998,6 +2004,7 @@ fn translate_add_constraint(
                 &set,
                 table_indexes,
             )?;
+            new_set_position = Some(btree.unique_sets.len());
             btree.unique_sets.push(set);
             automatic_index_data = Some((index, automatic.root_reg));
             automatic_index = Some(automatic);
@@ -2140,6 +2147,7 @@ fn translate_add_constraint(
             table: &btree,
             constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
             automatic_index: automatic_index.as_ref(),
+            unique_set: new_set_position.map(|position| &btree.unique_sets[position]),
             statement: input,
         }),
     )?;
