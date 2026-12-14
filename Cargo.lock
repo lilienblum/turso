@@ -3607,7 +3607,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3635,7 +3635,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-ast"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "bitflags 2.13.2",
  "limebase-turso-macros",
@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-core"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "aegis",
  "aes",
@@ -3733,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-ext"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "chrono",
  "getrandom 0.4.2",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-macros"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3751,7 +3751,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-parser"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "codspeed-criterion-compat",
  "criterion",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sdk-kit"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "bindgen 0.69.5",
  "env_logger",
@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sdk-kit-macros"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3790,7 +3790,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sqlite"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "limebase-turso-core",
  "limebase-turso-parser",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sync-engine"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "aristo",
  "base64",
@@ -3831,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "limebase-turso-sync-sdk-kit"
-version = "0.9.0-limebase.1"
+version = "0.9.0-limebase.2"
 dependencies = [
  "bindgen 0.69.5",
  "bytes",
