@@ -6130,7 +6130,7 @@ impl Pager {
     }
 
     /// Sync and publish the first page after its physical write completes.
-    pub(crate) fn finish_initial_page_write(&self, page: PageRef) -> IOResultOr<PageRef> {
+    fn finish_initial_page_write(&self, page: PageRef) -> IOResultOr<PageRef> {
         turso_assert!(page.is_loaded(), "page should be loaded");
         if self.wal.is_some()
             && !matches!(
@@ -6161,7 +6161,7 @@ impl Pager {
     /// Final step of [Pager::allocate_page1]: page 1 is written (and, for
     /// WAL-backed databases, fsync'd) to the main database file; publish it
     /// in the page cache and mark the database initialized.
-    fn finish_allocate_page1(&self, page: PageRef) -> IOResultOr<PageRef> {
+    pub(crate) fn finish_allocate_page1(&self, page: PageRef) -> IOResultOr<PageRef> {
         let page_key = PageCacheKey::new(page.get().id());
         let mut cache = self.page_cache.write();
         cache.insert(page_key, page.clone()).map_err(|e| {

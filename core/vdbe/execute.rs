@@ -20000,7 +20000,12 @@ fn op_journal_mode_inner(
 
             OpJournalModeSubState::SyncHeader => {
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Finalize;
-                if connection.get_sync_mode() != crate::SyncMode::Off {
+                // A new WAL database must persist page 1 before the first WAL commit,
+                // even with synchronous=OFF. Use the guarded header sync for both.
+                let first_page = !pager.db_initialized() && !connection.db.is_in_memory_db();
+                if connection.get_sync_mode() != crate::SyncMode::Off
+                    || (first_page && pager.wal().is_some())
+                {
                     let (wait, finish) = journal_header_wait(connection);
                     let _submitted = pager
                         .db_file
@@ -20024,7 +20029,7 @@ fn op_journal_mode_inner(
                         .page_ref
                         .as_ref()
                         .expect("mode change wrote page 1");
-                    return_if_io!(state, pager.finish_initial_page_write(page.clone()));
+                    return_if_io!(state, pager.finish_allocate_page1(page.clone()));
                 }
 
                 // Clear page cache
