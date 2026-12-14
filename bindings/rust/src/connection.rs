@@ -611,6 +611,87 @@ impl Connection {
         conn.last_insert_rowid()
     }
 
+    fn acquire_mvcc_operation(&self) -> Result<ConnectionOperationGuard> {
+        let guard = self.operation_gate.acquire(Operation::Batch)?;
+        self.check_interrupted_commit()?;
+        // These synchronous operations cannot drive deferred transaction cleanup.
+        if self.has_dangling_tx() {
+            return Err(Error::Misuse(
+                "finish pending transaction cleanup before accessing MVCC".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    /// Stage an application-assigned receipt in the current explicit MVCC transaction.
+    /// Serialize revision assignment through commit, using a fresh reader for the latest
+    /// committed revision. Roll back the writer if staging fails. Disk sync errors require
+    /// recovery before reusing a revision.
+    pub fn stage_mvcc_commit_receipt(&self, revision: u64, id: [u8; 16]) -> Result<()> {
+        let _operation = self.acquire_mvcc_operation()?;
+        Ok(self
+            .get_inner_connection()?
+            .stage_mvcc_commit_receipt(revision, id)?)
+    }
+
+    /// Look up a receipt in this connection's current snapshot.
+    pub fn mvcc_commit_receipt(&self, revision: u64) -> Result<Option<[u8; 16]>> {
+        let _operation = self.acquire_mvcc_operation()?;
+        Ok(self.get_inner_connection()?.mvcc_commit_receipt(revision)?)
+    }
+
+    /// Read the highest committed revision in this connection's current snapshot.
+    pub fn latest_mvcc_commit_receipt(&self) -> Result<Option<(u64, [u8; 16])>> {
+        let _operation = self.acquire_mvcc_operation()?;
+        Ok(self.get_inner_connection()?.latest_mvcc_commit_receipt()?)
+    }
+
+    /// Flush the engine-owned native log prefix with full device sync. Complete every
+    /// commit to be covered before calling this on a local FULL-mode connection.
+    /// Disable automatic checkpoints on weaker writers and run checkpoints under
+    /// FULL synchronous mode with device flushes enabled.
+    pub fn sync_mvcc_commit_log(&self) -> Result<()> {
+        let _operation = self.acquire_mvcc_operation()?;
+        Ok(self.get_inner_connection()?.sync_mvcc_commit_log()?)
+    }
+
+    /// Capture a checkpoint and its matching native log cursor from a local MVCC database.
+    ///
+    /// Run a blocking TRUNCATE checkpoint first. The callback runs under the engine's
+    /// exclusive checkpoint gate. Clone or copy this database's main file in the callback
+    /// and persist the cursor with that exact snapshot. Do network transfers after
+    /// returning. A concurrent transaction or a new commit can require a retry.
+    /// Authenticate the image digest and cursor together before serving a restored
+    /// database. Each stream must have a single source with exclusive write ownership.
+    pub fn with_mvcc_replication_snapshot<T>(
+        &self,
+        capture: impl FnOnce(&turso_core::mvcc::replication::MvccLogCursor) -> turso_core::Result<T>,
+    ) -> Result<T> {
+        let _operation = self.acquire_mvcc_operation()?;
+        Ok(self
+            .get_inner_connection()?
+            .with_mvcc_replication_snapshot(capture)?)
+    }
+
+    /// Read a bounded, confirmed prefix of the local MVCC log following `after`.
+    ///
+    /// Use a dedicated local connection configured with `synchronous=FULL`. On Apple
+    /// also set `fullfsync=1` on every writer. Weaker commits can remain beyond
+    /// the exported position until a subsequent full device flush covers them.
+    /// This operation performs synchronous disk I/O. Resume with the returned cursor.
+    /// When the engine requests a new snapshot, discard the stale continuation and
+    /// obtain a matching checkpoint through [Self::with_mvcc_replication_snapshot].
+    pub fn read_mvcc_replication_log(
+        &self,
+        after: &turso_core::mvcc::replication::MvccLogCursor,
+        max_bytes: usize,
+    ) -> Result<turso_core::mvcc::replication::MvccLogRead> {
+        let _operation = self.acquire_mvcc_operation()?;
+        Ok(self
+            .get_inner_connection()?
+            .read_mvcc_replication_log(after, max_bytes)?)
+    }
+
     /// Flush dirty pages to disk.
     /// This will write the dirty pages to the WAL.
     pub fn cacheflush(&self) -> Result<()> {
