@@ -77,3 +77,29 @@ async fn foreign_key_check_reads_current_transaction() -> turso::Result<()> {
         .is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn a_row_wait_is_optional_and_reset_restores_the_default() -> turso::Result<()> {
+    use std::time::Duration;
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.set_query_timeout(Duration::from_millis(150))?;
+    let mut stmt = conn
+        .prepare(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
+         SELECT 1 UNION ALL SELECT sum(i) FROM n",
+        )
+        .await?;
+    let mut rows = stmt.query(()).await?;
+    rows.pause_timeout_between_rows()?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 125250);
+    drop(rows);
+
+    let mut rows = stmt.query(()).await?;
+    assert!(rows.next().await?.is_some());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(matches!(rows.next().await, Err(Error::Interrupt(_))));
+    Ok(())
+}
