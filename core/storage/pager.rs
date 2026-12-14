@@ -109,6 +109,11 @@ impl HeaderRef {
         bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
     }
 
+    fn into_mut(self, pager: &Pager) -> Result<HeaderRefMut> {
+        pager.add_dirty(&self.page)?;
+        Ok(self.into_direct_write())
+    }
+
     fn into_direct_write(self) -> HeaderRefMut {
         if let Some(header) = self.logical_header {
             self.page.get_contents().write_database_header(&header);
@@ -123,8 +128,7 @@ pub(crate) struct HeaderRefMut(PageRef);
 impl HeaderRefMut {
     pub(crate) fn from_pager(pager: &Pager) -> IOResultOr<Self> {
         let header = return_if_io!(HeaderRef::from_pager(pager));
-        pager.add_dirty(&header.page)?;
-        Ok(IOResult::Done(header.into_direct_write()))
+        Ok(IOResult::Done(header.into_mut(pager)?))
     }
 
     /// The journal-mode switch writes page 1 directly while it owns the database.
@@ -3682,7 +3686,7 @@ impl Pager {
                     return Ok(IOResult::Done(()));
                 }
                 _ => {
-                    return_if_io!(self.commit_wal(
+                    let wrote_pages = return_if_io!(self.commit_wal_pages(
                         connection.wal_auto_actions(),
                         connection.get_wal_autocheckpoint(),
                         sync_mode,
@@ -3703,6 +3707,11 @@ impl Pager {
                         connection.db.update_schema_if_newer(schema);
                     }
 
+                    if update_transaction_state {
+                        connection
+                            .pending_changes
+                            .finish(None, wrote_pages.then_some(&connection.db.subscriptions));
+                    }
                     if self.commit_info.read().state != CommitState::AutoCheckpoint {
                         complete_commit();
                         self.clear_savepoints()?;
@@ -3733,6 +3742,7 @@ impl Pager {
             // TODO: Unsure what the semantics of "end_tx" is for in-memory databases, ephemeral tables and ephemeral indexes.
             return;
         };
+        connection.pending_changes.finish(None, None);
         let (is_write, schema_did_change) = match connection.get_tx_state() {
             TransactionState::Write { schema_did_change } => (true, schema_did_change),
             _ => (false, false),
@@ -4734,7 +4744,6 @@ impl Pager {
     /// commit time. Only `WalAutoActions::Checkpoint` is consulted here — it
     /// gates the post-commit auto-checkpoint when `should_checkpoint()` is
     /// true.
-    #[instrument(skip_all, level = Level::DEBUG)]
     pub fn commit_wal(
         &self,
         allowed_auto_actions: WalAutoActions,
@@ -4742,6 +4751,26 @@ impl Pager {
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
+        Ok(self
+            .commit_wal_pages(
+                allowed_auto_actions,
+                checkpoint_threshold,
+                sync_mode,
+                data_sync_retry,
+            )?
+            .map(|_| ()))
+    }
+
+    /// Returns true if this commit published new frames. Syncing an existing WAL can
+    /// succeed without publishing any pages.
+    #[instrument(name = "commit_wal", skip_all, level = Level::DEBUG)]
+    pub(crate) fn commit_wal_pages(
+        &self,
+        allowed_auto_actions: WalAutoActions,
+        checkpoint_threshold: u32,
+        sync_mode: SyncMode,
+        data_sync_retry: bool,
+    ) -> IOResultOr<bool> {
         {
             let mut commit_info = self.commit_info.write();
             if commit_info.state == CommitState::PrepareWal {
@@ -4791,7 +4820,7 @@ impl Pager {
         checkpoint_threshold: u32,
         sync_mode: SyncMode,
         data_sync_retry: bool,
-    ) -> IOResultOr<()> {
+    ) -> IOResultOr<bool> {
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("commit_wal() called without WAL");
             return Err(LimboError::InternalError("commit_wal() called without WAL".into()).into());
@@ -4954,7 +4983,7 @@ impl Pager {
                             self.dirty_pages.read().is_empty(),
                             "dirty pages must be empty if no frames prepared"
                         );
-                        return Ok(IOResult::Done(()));
+                        return Ok(IOResult::Done(false));
                     }
                     // Submit all WAL writes
                     let wal_file = wal.wal_file()?;
@@ -5051,7 +5080,7 @@ impl Pager {
                         // Nothing to publish: the frames this fsync covered
                         // published themselves via finish_append_frames_commit()
                         // when they were appended.
-                        return Ok(IOResult::Done(()));
+                        return Ok(IOResult::Done(false));
                     }
                     commit_info.state = CommitState::WalCommitDone;
                 }
@@ -5069,7 +5098,7 @@ impl Pager {
                     if need_checkpoint {
                         commit_info.state = CommitState::AutoCheckpoint;
                     }
-                    return Ok(IOResult::Done(()));
+                    return Ok(IOResult::Done(true));
                 }
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
             }
@@ -5135,6 +5164,10 @@ impl Pager {
         wal.read_frame_raw(frame_no, frame)
     }
 
+    pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
+        self.wal_insert_frame_with_hook(frame_no, frame, |_| {})
+    }
+
     #[instrument(skip_all, level = Level::DEBUG)]
     #[aristo::intent(
         "The cached page is updated only from a frame past the end of the WAL, because a frame already in the WAL can be older than the cached page.",
@@ -5146,7 +5179,12 @@ impl Pager {
         verify = "full",
         id = "wal_insert_frame_marks_cached_page_with_frame_number"
     )]
-    pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
+    pub(crate) fn wal_insert_frame_with_hook(
+        &self,
+        frame_no: u64,
+        frame: &[u8],
+        on_append: impl FnOnce(&WalFrameInfo),
+    ) -> Result<WalFrameInfo> {
         turso_assert!(
             self.is_authenticated(),
             "WAL frame insertion requires an authenticated pager"
@@ -5209,6 +5247,33 @@ impl Pager {
             raw_page,
             self.get_sync_type(),
         )?;
+        let result = self.update_cache_from_wal_frame(
+            frame_no,
+            frame_is_new,
+            wal.checkpoint_epoch(),
+            &header,
+            raw_page,
+        );
+        let info = WalFrameInfo {
+            page_no: header.page_number,
+            db_size: header.db_size,
+        };
+        // The append succeeded even if updating the local cache failed.
+        if frame_is_new {
+            on_append(&info);
+        }
+        result?;
+        Ok(info)
+    }
+
+    fn update_cache_from_wal_frame(
+        &self,
+        frame_no: u64,
+        frame_is_new: bool,
+        checkpoint_epoch: u32,
+        header: &crate::storage::sqlite3_ondisk::WalFrameHeader,
+        raw_page: &[u8],
+    ) -> Result<()> {
         let cached_page = if frame_is_new {
             self.cache_get(header.page_number as usize)?
         } else {
@@ -5221,7 +5286,7 @@ impl Pager {
                 page.get().id() == header.page_number as usize,
                 "page has unexpected id"
             );
-            page.set_wal_tag(frame_no, wal.checkpoint_epoch());
+            page.set_wal_tag(frame_no, checkpoint_epoch);
         }
         if header.page_number == 1 {
             let db_size = self.io.block(|| {
@@ -5252,10 +5317,7 @@ impl Pager {
             }
             dirty_pages.clear();
         }
-        Ok(WalFrameInfo {
-            page_no: header.page_number,
-            db_size: header.db_size,
-        })
+        Ok(())
     }
 
     pub fn is_checkpointing(&self) -> bool {

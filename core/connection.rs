@@ -604,6 +604,8 @@ pub struct Connection {
     /// Ordered row changes captured once per connection transaction, with
     /// consumer indexes for materialized-view maintenance.
     pub(crate) transaction_changes: crate::incremental::view::TransactionChanges,
+    /// Changes to publish to subscribers when this transaction commits.
+    pub(crate) pending_changes: crate::subscription::PendingChanges,
     /// Prepared IVM bytecode keyed by schema epoch and physical view layout.
     pub(crate) maintenance_program_cache:
         crate::incremental::vdbe_maintenance::MaintenanceProgramCache,
@@ -875,6 +877,7 @@ impl Connection {
             failure_injector: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
             yield_instance_id_counter: AtomicU64::new(1),
+            pending_changes: Default::default(),
             transaction_changes: TransactionChanges::with_io(db.io.clone()),
             maintenance_program_cache:
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
@@ -2336,7 +2339,17 @@ impl Connection {
             // The C API can call this directly inside a SQL write transaction.
             Some(self.pin_journal_mode()?)
         };
-        self.pager.load().wal_insert_frame(frame_no, frame)
+        self.pager
+            .load()
+            .wal_insert_frame_with_hook(frame_no, frame, |info| {
+                // Imported pages can replace dirty SQL pages without describing their row keys.
+                if info.is_commit_frame() {
+                    self.pending_changes.finish(None, None);
+                    self.db.subscriptions.refresh();
+                } else {
+                    self.pending_changes.record_refresh(self);
+                }
+            })
     }
 
     /// Start WAL session by initiating read+write transaction for this connection
@@ -2417,11 +2430,12 @@ impl Connection {
                 ));
             }
 
+            let mut committed = false;
             let commit_err = if force_commit {
                 pager
                     .io
                     .block(|| {
-                        return_if_io!(pager.commit_wal(
+                        committed = return_if_io!(pager.commit_wal_pages(
                             WalAutoActions::empty(),
                             self.get_wal_autocheckpoint(),
                             self.get_sync_mode(),
@@ -2460,6 +2474,8 @@ impl Connection {
             }
             wal.end_write_tx();
             wal.end_read_tx();
+            self.pending_changes
+                .finish(None, committed.then_some(&self.db.subscriptions));
             if let Some(err) = commit_err {
                 return Err(err);
             }
@@ -5247,7 +5263,9 @@ impl Connection {
     }
 
     pub(crate) fn push_named_savepoint(&self, frame: NamedSavepointFrame) {
-        self.named_savepoints.write().push(frame);
+        let mut frames = self.named_savepoints.write();
+        self.pending_changes.open_savepoint();
+        frames.push(frame);
     }
 
     /// Snapshot the in-memory schemas (main, temp, attached) for a
@@ -5285,6 +5303,7 @@ impl Connection {
         if savepoints[target_idx].starts_transaction && target_idx == 0 {
             return SavepointResult::Commit;
         }
+        self.pending_changes.release_savepoints(target_idx);
         savepoints.truncate(target_idx);
         SavepointResult::Release
     }
@@ -5295,6 +5314,7 @@ impl Connection {
             .iter()
             .rposition(|savepoint| savepoint.name == name)?;
         let frame = &savepoints[target_idx];
+        self.pending_changes.rollback_to_savepoint(target_idx);
         let info = RollbackFrameInfo {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),
@@ -5308,7 +5328,11 @@ impl Connection {
     }
 
     fn clear_named_savepoints(&self) {
-        self.named_savepoints.write().clear();
+        let mut frames = self.named_savepoints.write();
+        if !frames.is_empty() {
+            self.pending_changes.release_savepoints(0);
+            frames.clear();
+        }
     }
 
     /// Remove every savepoint of the ended transaction: the connection's
