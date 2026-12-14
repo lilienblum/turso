@@ -1191,6 +1191,7 @@ pub struct ProgramState {
     /// Indicate whether an [Insn::Once] instruction at a given program counter position has already been executed, well, once.
     once: SmallVec<[u32; 4]>,
     pub execution_state: ProgramExecutionState,
+    returning_bytes: u64,
     /// Per-execution statement deadline derived from the connection query timeout.
     /// `None` means no timeout.
     pub query_deadline: Option<crate::MonotonicInstant>,
@@ -1407,6 +1408,7 @@ impl ProgramState {
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
+            returning_bytes: 0,
             query_deadline: None,
             explicit_checkpoint_guard: None,
             parameters: Vec::new(),
@@ -1633,6 +1635,7 @@ impl ProgramState {
         self.ended_coroutine.clear();
         self.once.clear();
         self.execution_state = ProgramExecutionState::Init;
+        self.returning_bytes = 0;
         self.query_deadline = None;
         self.explicit_checkpoint_guard = None;
         self.current_time = None;
@@ -4995,6 +4998,7 @@ pub(crate) fn decode_serial_type_into_register(
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Blob value".into()));
             }
+            value::check_length(content_size)?;
             let blob_data = &data[..content_size];
             match dest {
                 Register::Value(Value::Blob(existing_blob)) => {
@@ -5010,6 +5014,7 @@ pub(crate) fn decode_serial_type_into_register(
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Text value".into()));
             }
+            value::check_length(content_size)?;
             let text_data = &data[..content_size];
             match dest {
                 Register::Value(Value::Text(existing_text)) => {

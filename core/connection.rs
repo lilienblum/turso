@@ -635,6 +635,9 @@ pub struct Connection {
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
     query_timeout_ms: AtomicU64,
+    max_value_bytes: AtomicU64,
+    pub(crate) max_row_bytes: AtomicU64,
+    pub(crate) max_returning_bytes: AtomicU64,
     /// True when sqlite3_interrupt()-style cancellation is pending for active root statements.
     interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
@@ -892,6 +895,9 @@ impl Connection {
             busy_handler: RwLock::new(BusyHandler::None),
             progress_handler: ProgressHandler::new(),
             query_timeout_ms: AtomicU64::new(0),
+            max_value_bytes: AtomicU64::new(u64::MAX),
+            max_row_bytes: AtomicU64::new(u64::MAX),
+            max_returning_bytes: AtomicU64::new(u64::MAX),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
             private_mvcc_bootstrap: is_mvcc_bootstrap_connection,
@@ -4998,6 +5004,35 @@ impl Connection {
             BusyHandler::Timeout(d) => *d,
             _ => Duration::ZERO,
         }
+    }
+
+    /// Limit the bytes in one text or blob, one result row and all packed
+    /// RETURNING records of a statement. Set each to usize::MAX to restore
+    /// the defaults. The engine's maximum value size still applies.
+    pub fn set_sql_limits(&self, value: usize, row: usize, returning: usize) {
+        // Keep the unset sentinel distinct from an explicit limit equal to
+        // the engine ceiling, including on 32-bit targets.
+        let bytes = |n: usize| if n == usize::MAX { u64::MAX } else { n as u64 };
+        self.max_value_bytes.store(bytes(value), Ordering::Relaxed);
+        self.max_row_bytes.store(bytes(row), Ordering::Relaxed);
+        self.max_returning_bytes
+            .store(bytes(returning), Ordering::Relaxed);
+    }
+
+    pub(crate) fn value_limit(&self) -> usize {
+        self.max_value_bytes
+            .load(Ordering::Relaxed)
+            .min(crate::Value::MAX_BLOB_LENGTH as u64) as usize
+    }
+
+    pub(crate) fn has_value_limit(&self) -> bool {
+        self.max_value_bytes.load(Ordering::Relaxed) != u64::MAX
+    }
+
+    pub(crate) fn has_sql_limits(&self) -> bool {
+        self.has_value_limit()
+            || self.max_row_bytes.load(Ordering::Relaxed) != u64::MAX
+            || self.max_returning_bytes.load(Ordering::Relaxed) != u64::MAX
     }
 
     /// Sets the maximum duration a statement is allowed to run.
