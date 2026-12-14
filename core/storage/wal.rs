@@ -799,6 +799,8 @@ pub trait Wal: Debug + Send + Sync {
     /// whose btree page was materialized past a pinned reader's frame is invisible in that
     /// reader's snapshot, so its version-store copy must be retained).
     fn min_pinned_read_frame(&self) -> Option<u64>;
+    /// First WAL frame visible in this reader snapshot.
+    fn get_min_frame(&self) -> u64;
     /// The shared backfill boundary: WAL frames at or below this are durably copied into the DB
     /// file, so a version materialized there is reachable by EVERY snapshot (including a db-file
     /// reader pinned at the boundary). Used as the passive-checkpoint version-store GC floor.
@@ -4341,6 +4343,10 @@ impl Wal for WalFile {
 
     fn min_pinned_read_frame(&self) -> Option<u64> {
         self.coordination.min_pinned_read_frame()
+    }
+
+    fn get_min_frame(&self) -> u64 {
+        self.min_frame.load(Ordering::Acquire)
     }
 
     fn backfill_frame(&self) -> u64 {
