@@ -454,18 +454,12 @@ impl Statement {
             turso_sdk_kit::rsapi::TursoStatusCode::Done => {
                 Poll::Ready(Ok(Step::Done(stmt.last_insert_rowid())))
             }
-            turso_sdk_kit::rsapi::TursoStatusCode::Io => {
-                stmt.run_io()?;
-                if let Some(extra_io) = &self.conn.extra_io {
-                    extra_io(cx.waker().clone())?;
-                }
-                Poll::Pending
-            }
+            turso_sdk_kit::rsapi::TursoStatusCode::Io => self.conn.poll_statement_io(&stmt, cx),
         }
     }
     /// Query the database with this prepared statement.
     pub async fn query(&mut self, params: impl IntoParams) -> Result<Rows> {
-        let operation_guard = self.conn.acquire_shared_operation()?;
+        let operation_guard = self.conn.start_statement().await?;
         self.query_with_operation_guard(params, Some(operation_guard))
             .await
     }
@@ -506,7 +500,7 @@ impl Statement {
 
     /// Execute this prepared statement.
     pub async fn execute(&mut self, params: impl IntoParams) -> Result<u64> {
-        let operation_guard = self.conn.acquire_shared_operation()?;
+        let operation_guard = self.conn.start_statement().await?;
         self.execute_with_operation_guard(params, Some(operation_guard))
             .await
     }

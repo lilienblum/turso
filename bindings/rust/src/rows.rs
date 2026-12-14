@@ -11,12 +11,14 @@ pub struct Rows {
     _operation_guard: Option<ConnectionOperationGuard>,
     exhausted: bool,
     last_insert_rowid: Option<i64>,
+    first_step: bool,
 }
 
 impl Rows {
     pub(crate) fn new(inner: Statement, operation_guard: Option<ConnectionOperationGuard>) -> Self {
         Self {
             inner,
+            first_step: operation_guard.is_some(),
             _operation_guard: operation_guard,
             exhausted: false,
             last_insert_rowid: None,
@@ -59,6 +61,13 @@ impl Rows {
     pub async fn next(&mut self) -> Result<Option<Row>> {
         if self.exhausted {
             return Ok(None);
+        }
+        // query() binds parameters. The transaction can be dropped before this
+        // first call actually executes the SQL, including a prepared COMMIT.
+        // Keep the original guard while a clone finishes any pending cleanup.
+        if self.first_step {
+            self._operation_guard = Some(self.inner.conn.start_statement().await?);
+            self.first_step = false;
         }
         struct Next {
             columns: usize,

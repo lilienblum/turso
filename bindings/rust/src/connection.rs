@@ -8,15 +8,34 @@ use crate::Row;
 use crate::Rows;
 use crate::Statement;
 use std::fmt::Debug;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::task::Waker;
+use std::task::{Context, Poll, Waker};
+use turso_sdk_kit::rsapi::{TursoStatement, TursoStatusCode};
 pub type Result<T> = std::result::Result<T, Error>;
 
-const EXCLUSIVE_OPERATION: usize = usize::MAX;
+// Low bits count active statements, including open Rows. Deferred cleanup can
+// run alongside those statements, but only one cleanup may run at a time.
+// A batch reserves the entire word, so it requires an idle connection.
+const CLEANUP_BIT: usize = 1 << (usize::BITS - 1);
+
+/// A caller's operation on the connection.
+#[derive(Clone, Copy)]
+enum Operation {
+    Statement,
+    Batch,
+}
+
+/// What a guard holds in the gate. A caller does not hold a cleanup
+/// reservation directly: the connection takes it around deferred cleanup.
+#[derive(Clone, Copy)]
+enum Reservation {
+    Statement,
+    Cleanup,
+    Batch,
+}
 
 struct ConnectionOperationGate {
     state: AtomicUsize,
@@ -24,28 +43,19 @@ struct ConnectionOperationGate {
 
 pub(crate) struct ConnectionOperationGuard {
     gate: Arc<ConnectionOperationGate>,
-    exclusive: bool,
+    reservation: Reservation,
 }
 
-/// Atomic wrapper for [DropBehavior]
-pub(crate) struct AtomicDropBehavior {
-    inner: AtomicU8,
-}
-
-impl AtomicDropBehavior {
-    fn new(behavior: DropBehavior) -> Self {
-        Self {
-            inner: AtomicU8::new(behavior.into()),
-        }
-    }
-
-    fn load(&self, ordering: Ordering) -> DropBehavior {
-        self.inner.load(ordering).into()
-    }
-
-    pub(crate) fn store(&self, behavior: DropBehavior, ordering: Ordering) {
-        self.inner.store(behavior.into(), ordering);
-    }
+/// The transaction state that the clones of one connection share.
+#[derive(Default)]
+struct TransactionState {
+    /// The action to apply for a dropped `Transaction`, with the generation of
+    /// the transaction that is open when the handle drops.
+    pending: Option<(u64, DropBehavior)>,
+    /// Counts the transactions that `Transaction` handles started. A handle
+    /// stops acting on its transaction when another handle starts one, because
+    /// a `BEGIN` succeeds only after the first transaction ended.
+    begins: u64,
 }
 
 // A database connection.
@@ -56,14 +66,10 @@ pub struct Connection {
     /// inner connection has been recyled into the connection pool
     inner: Option<Arc<turso_sdk_kit::rsapi::TursoConnection>>,
     pub(crate) transaction_behavior: TransactionBehavior,
-    /// If there is a dangling transaction after it was dropped without being finished,
-    /// [Connection::dangling_tx] will be set to the [DropBehavior] of the dangling transaction,
-    /// and the corresponding action will be taken when a new transaction is requested
-    /// or the connection queries/executes.
-    /// We cannot do this eagerly on Drop because drop is not async.
-    ///
-    /// By default, the value is [DropBehavior::Ignore] which effectively does nothing.
-    pub(crate) dangling_tx: AtomicDropBehavior,
+    /// The pending cleanup of a dropped `Transaction` and the generation of the
+    /// transaction that a live handle started. Clones share this state because
+    /// they all use the same inner connection.
+    transaction_state: Arc<Mutex<TransactionState>>,
     pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
     operation_gate: Arc<ConnectionOperationGate>,
 }
@@ -75,7 +81,7 @@ impl Clone for Connection {
         Self {
             inner: self.inner.clone(),
             transaction_behavior: self.transaction_behavior,
-            dangling_tx: AtomicDropBehavior::new(self.dangling_tx.load(Ordering::SeqCst)),
+            transaction_state: self.transaction_state.clone(),
             extra_io: self.extra_io.clone(),
             operation_gate: self.operation_gate.clone(),
         }
@@ -91,47 +97,164 @@ impl Connection {
         let connection = Connection {
             inner: Some(conn),
             transaction_behavior: TransactionBehavior::Deferred,
-            dangling_tx: AtomicDropBehavior::new(DropBehavior::Ignore),
+            transaction_state: Arc::new(Mutex::new(TransactionState::default())),
             extra_io,
             operation_gate: Arc::new(ConnectionOperationGate::new()),
         };
         connection
     }
 
-    pub(crate) async fn maybe_handle_dangling_tx(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
-            DropBehavior::Rollback => {
-                let mut stmt = self.prepare("ROLLBACK").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+    pub(crate) async fn start_statement(&self) -> Result<ConnectionOperationGuard> {
+        self.begin_operation(Operation::Statement).await
+    }
+
+    /// Report an interrupted deferred commit, apply any deferred cleanup of a
+    /// dropped `Transaction`, and take the guard for `operation`. Every SQL
+    /// entry point starts here, so a new one cannot skip a step.
+    async fn begin_operation(&self, operation: Operation) -> Result<ConnectionOperationGuard> {
+        self.check_interrupted_commit()?;
+        match operation {
+            Operation::Batch => {
+                let guard = self.operation_gate.acquire(Operation::Batch)?;
+                self.maybe_handle_dangling_tx_without_operation_guard()
+                    .await?;
+                Ok(guard)
             }
-            DropBehavior::Commit => {
-                let mut stmt = self.prepare("COMMIT").await?;
-                stmt.execute(()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+            Operation::Statement => {
+                if self.has_dangling_tx() {
+                    let _cleanup = self.operation_gate.acquire_cleanup()?;
+                    self.maybe_handle_dangling_tx_without_operation_guard()
+                        .await?;
+                }
+                self.operation_gate.acquire(Operation::Statement)
             }
-            DropBehavior::Ignore => {}
-            DropBehavior::Panic => {
-                panic!("Transaction dropped unexpectedly.");
-            }
+        }
+    }
+
+    /// Report a deferred commit that ended before it finished, once.
+    fn check_interrupted_commit(&self) -> Result<()> {
+        if self.take_interrupted_commit() {
+            return Err(Error::Error(
+                "the dropped transaction's commit was interrupted; check whether it was committed"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
 
+    fn has_dangling_tx(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|conn| !conn.get_auto_commit())
+            && self.transaction_state.lock().unwrap().pending.is_some()
+    }
+
+    /// Report and clear a deferred commit whose transaction ended before the
+    /// commit finished. A caller can cancel the call that runs the commit
+    /// while it waits for I/O, and the commit then may or may not have reached
+    /// the disk. Returning an error once stops later statements from
+    /// continuing as if the commit had finished. A cleanup that is still
+    /// running holds the cleanup bit, so its commit is not reported.
+    fn take_interrupted_commit(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return false;
+        };
+        if !inner.get_auto_commit() || self.operation_gate.cleanup_active() {
+            return false;
+        }
+        let mut state = self.transaction_state.lock().unwrap();
+        if matches!(state.pending, Some((_, DropBehavior::Commit))) {
+            state.pending = None;
+            return true;
+        }
+        false
+    }
+
+    /// Record that a `Transaction` handle started a transaction and return the
+    /// number of that begin.
+    pub(crate) fn note_transaction_begin(&self) -> u64 {
+        let mut state = self.transaction_state.lock().unwrap();
+        state.begins += 1;
+        state.begins
+    }
+
+    /// The generation of the transaction that a handle may commit or roll
+    /// back. SQL on the connection can end the handle's transaction and start
+    /// another one; the handle acts on that one, as SQL and rusqlite do, but
+    /// not after another handle started a transaction.
+    pub(crate) fn transaction_target(&self, begins: u64) -> Result<u64> {
+        let state = self.transaction_state.lock().unwrap();
+        if state.begins != begins {
+            return Err(Error::Misuse("transaction is no longer active".to_string()));
+        }
+        Ok(self
+            .get_inner_connection()?
+            .explicit_transaction_generation())
+    }
+
+    /// Store the cleanup of a dropped `Transaction` handle. A transaction that
+    /// another handle started after this one stays untouched.
+    pub(crate) fn defer_transaction(&self, begins: u64, behavior: DropBehavior) {
+        let mut state = self.transaction_state.lock().unwrap();
+        let Some(conn) = self.inner.as_ref() else {
+            return;
+        };
+        // The engine already ended the transaction, so there is nothing to
+        // clean up. A stored ROLLBACK would fail on every later call.
+        if conn.get_auto_commit() {
+            return;
+        }
+        if state.begins != begins {
+            return;
+        }
+        // Clean up the transaction that is open now. SQL can have ended the
+        // handle's transaction and started another one.
+        state.pending = (behavior != DropBehavior::Ignore)
+            .then_some((conn.explicit_transaction_generation(), behavior));
+    }
+
+    pub(crate) async fn transaction_control(&self, sql: &str, owner: Option<u64>) -> Result<u64> {
+        let _operation = self.start_statement().await?;
+        self.step_transaction_control(sql, owner).await
+    }
+
+    async fn step_transaction_control(&self, sql: &str, owner: Option<u64>) -> Result<u64> {
+        let mut stmt = self.get_inner_connection()?.prepare_single(sql)?;
+        std::future::poll_fn(|cx| {
+            let (status, generation) = stmt.step_transaction_control(owner, Some(cx.waker()))?;
+            match status {
+                TursoStatusCode::Done => Poll::Ready(Ok(generation)),
+                TursoStatusCode::Io => self.poll_statement_io(&stmt, cx),
+                TursoStatusCode::Row => unreachable!("transaction control does not return rows"),
+            }
+        })
+        .await
+    }
+
+    pub(crate) fn poll_statement_io<T>(
+        &self,
+        stmt: &TursoStatement,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<T>> {
+        stmt.run_io()?;
+        if let Some(extra_io) = &self.extra_io {
+            extra_io(cx.waker().clone())?;
+        }
+        Poll::Pending
+    }
+
     /// Query the database with SQL.
     pub async fn query(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<Rows> {
-        self.maybe_handle_dangling_tx().await?;
+        let operation = self.start_statement().await?;
         let mut stmt = self.prepare(sql).await?;
-        stmt.query(params).await
+        stmt.query_with_operation_guard(params, Some(operation))
+            .await
     }
 
     /// Execute SQL statement on the database.
     pub async fn execute(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<u64> {
-        self.maybe_handle_dangling_tx().await?;
-        let mut stmt = self.prepare(sql).await?;
-        stmt.execute(params).await
+        let _operation = self.start_statement().await?;
+        self.execute_without_operation_guard(sql, params).await
     }
 
     /// get the inner connection
@@ -144,9 +267,7 @@ impl Connection {
 
     /// Execute a batch of SQL statements on the database.
     pub async fn execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
-        let _operation = self.acquire_exclusive_operation()?;
-        self.maybe_handle_dangling_tx_without_operation_guard()
-            .await?;
+        let _operation = self.begin_operation(Operation::Batch).await?;
         self.prepare_execute_batch(sql).await?;
         Ok(())
     }
@@ -262,9 +383,7 @@ impl Connection {
                     results: Vec::new(),
                 })?;
         }
-        let _operation = self.acquire_exclusive_operation()?;
-        self.maybe_handle_dangling_tx_without_operation_guard()
-            .await?;
+        let _operation = self.begin_operation(Operation::Batch).await?;
         // With a transaction already open on the connection, another BEGIN
         // would fail; the statements join the open transaction instead
         // (matching the serverless driver).
@@ -395,30 +514,56 @@ impl Connection {
         }
     }
 
-    pub(crate) fn acquire_shared_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire_shared()
-    }
-
-    fn acquire_exclusive_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire_exclusive()
-    }
-
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        match self.dangling_tx.load(Ordering::SeqCst) {
-            DropBehavior::Rollback => {
-                self.execute_without_operation_guard("ROLLBACK", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
+        let Some((generation, mut behavior)) = self.transaction_state.lock().unwrap().pending
+        else {
+            return Ok(());
+        };
+        let conn = self.get_inner_connection()?;
+        let mut commit_error = None;
+        while !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation {
+            let sql = match behavior {
+                DropBehavior::Rollback => "ROLLBACK",
+                DropBehavior::Commit => "COMMIT",
+                DropBehavior::Ignore => {
+                    unreachable!("ignore does not schedule transaction cleanup")
+                }
+                DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
+            };
+            match self.step_transaction_control(sql, Some(generation)).await {
+                Ok(_) => break,
+                Err(error @ (Error::Constraint(_) | Error::BusySnapshot(_)))
+                    if behavior == DropBehavior::Commit =>
+                {
+                    // This transaction cannot commit. Record the rollback before
+                    // polling it so another call can finish it after cancellation.
+                    let mut current = self.transaction_state.lock().unwrap();
+                    if current.pending != Some((generation, behavior)) {
+                        return Err(error);
+                    }
+                    behavior = DropBehavior::Rollback;
+                    current.pending = Some((generation, behavior));
+                    commit_error = Some(error);
+                }
+                Err(error) => {
+                    // The engine ended the transaction, so the stored action
+                    // cannot run. Report the error once instead of on every
+                    // later call.
+                    if conn.get_auto_commit() {
+                        let mut current = self.transaction_state.lock().unwrap();
+                        if current.pending == Some((generation, behavior)) {
+                            current.pending = None;
+                        }
+                    }
+                    return Err(commit_error.unwrap_or(error));
+                }
             }
-            DropBehavior::Commit => {
-                self.execute_without_operation_guard("COMMIT", ()).await?;
-                self.dangling_tx
-                    .store(DropBehavior::Ignore, Ordering::SeqCst);
-            }
-            DropBehavior::Ignore => {}
-            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
         }
-        Ok(())
+        let mut current = self.transaction_state.lock().unwrap();
+        if current.pending == Some((generation, behavior)) {
+            current.pending = None;
+        }
+        commit_error.map_or(Ok(()), Err)
     }
 
     async fn execute_without_operation_guard(
@@ -572,51 +717,51 @@ impl ConnectionOperationGate {
         }
     }
 
-    fn acquire_shared(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
-        let mut state = self.state.load(Ordering::Acquire);
-        loop {
-            if state == EXCLUSIVE_OPERATION {
-                return Err(Error::Misuse(
-                    "connection is busy executing a batch".to_string(),
-                ));
-            }
-            match self.state.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(ConnectionOperationGuard {
-                        gate: self.clone(),
-                        exclusive: false,
-                    });
-                }
-                Err(current) => state = current,
-            }
-        }
+    /// Whether a deferred cleanup holds the gate.
+    fn cleanup_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CLEANUP_BIT != 0
     }
 
-    fn acquire_exclusive(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
+    fn acquire(self: &Arc<Self>, operation: Operation) -> Result<ConnectionOperationGuard> {
+        self.reserve(match operation {
+            Operation::Statement => Reservation::Statement,
+            Operation::Batch => Reservation::Batch,
+        })
+    }
+
+    fn acquire_cleanup(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
+        self.reserve(Reservation::Cleanup)
+    }
+
+    fn reserve(self: &Arc<Self>, reservation: Reservation) -> Result<ConnectionOperationGuard> {
         self.state
-            .compare_exchange(0, EXCLUSIVE_OPERATION, Ordering::AcqRel, Ordering::Acquire)
+            .fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |state| match reservation {
+                    Reservation::Batch if state == 0 => Some(usize::MAX),
+                    Reservation::Cleanup if state < CLEANUP_BIT - 1 => Some(state | CLEANUP_BIT),
+                    Reservation::Statement if state < CLEANUP_BIT - 1 => Some(state + 1),
+                    _ => None,
+                },
+            )
             .map_err(|_| Error::Misuse("connection is busy with another operation".to_string()))?;
         Ok(ConnectionOperationGuard {
             gate: self.clone(),
-            exclusive: true,
+            reservation,
         })
     }
 }
 
 impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
-        if self.exclusive {
-            let previous = self.gate.state.swap(0, Ordering::Release);
-            debug_assert_eq!(previous, EXCLUSIVE_OPERATION);
-        } else {
-            let previous = self.gate.state.fetch_sub(1, Ordering::Release);
-            debug_assert!(previous > 0 && previous != EXCLUSIVE_OPERATION);
-        }
+        let reservation = match self.reservation {
+            Reservation::Statement => 1,
+            Reservation::Cleanup => CLEANUP_BIT,
+            Reservation::Batch => usize::MAX,
+        };
+        let previous = self.gate.state.fetch_sub(reservation, Ordering::Release);
+        debug_assert!(previous >= reservation);
     }
 }
 
@@ -624,6 +769,19 @@ impl Drop for ConnectionOperationGuard {
 mod tests {
     use super::*;
     use crate::Builder;
+
+    #[test]
+    fn one_cleanup_can_run_with_existing_statements() {
+        let gate = Arc::new(ConnectionOperationGate::new());
+        let reader = gate.acquire(Operation::Statement).unwrap();
+        let cleanup = gate.acquire_cleanup().unwrap();
+        assert!(gate.acquire_cleanup().is_err());
+        assert!(gate.acquire(Operation::Statement).is_err());
+        drop(reader);
+        assert!(gate.acquire(Operation::Batch).is_err());
+        drop(cleanup);
+        assert!(gate.acquire(Operation::Batch).is_ok());
+    }
 
     #[tokio::test]
     async fn rollback_batch_preserves_both_errors() {
