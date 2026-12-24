@@ -21,7 +21,7 @@ use turso_core::{
     storage::database::DatabaseFile, types::AsValueRef, ConnectOpts, Connection, Database,
     DatabaseOpts, DatabaseStorage, EncryptionKey, IOResult, LimboError, OpenDbAsyncState,
     OpenFlags, OpenOptions, PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId,
-    PageLocation, QueryMode, Statement, StepResult, IO,
+    PageLocation, Statement, StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -1168,10 +1168,8 @@ impl TursoDatabase {
     }
 }
 
-struct CachedStatement {
-    program: Arc<turso_core::PreparedProgram>,
-    query_mode: QueryMode,
-}
+pub mod statement_cache;
+use statement_cache::StatementCache;
 
 #[derive(Clone)]
 pub struct TursoConnection {
@@ -1179,7 +1177,7 @@ pub struct TursoConnection {
     concurrent_guard: Arc<ConcurrentGuard>,
     connection: Arc<Connection>,
     sync_busy: Option<Arc<SyncBusyGate>>,
-    cached_statements: Arc<Mutex<HashMap<String, Arc<CachedStatement>>>>,
+    cached_statements: Arc<Mutex<StatementCache>>,
     /// Weak refs to every statement handle created by this connection, keyed
     /// by a monotonic ID. Statements remove themselves on drop, so this map
     /// only ever contains live entries. `close()` upgrades each remaining
@@ -1203,7 +1201,7 @@ impl TursoConnection {
             connection,
             sync_busy,
             concurrent_guard: Arc::new(ConcurrentGuard::new()),
-            cached_statements: Arc::new(Mutex::new(HashMap::new())),
+            cached_statements: Arc::new(Mutex::new(StatementCache::default())),
             stmts: Arc::new(Mutex::new(HashMap::new())),
             next_stmt_id: Arc::new(AtomicUsize::new(0)),
         })
@@ -1436,44 +1434,42 @@ impl TursoConnection {
         Ok(self.new_statement(statement))
     }
 
-    /// Prepare a statement from the provided SQL string and cache it for future use.
+    /// Reuse compatible programs for recurring SQL on this connection.
     pub fn prepare_cached(&self, sql: impl AsRef<str>) -> Result<Box<TursoStatement>, TursoError> {
         if self.sync_operation_active() {
             return Err(sync_busy_error());
         }
-        let sql_str = sql.as_ref();
-
-        // Check if we have a cached version
-        if let Some(cached) = self.cached_statements.lock().unwrap().get(sql_str) {
-            if cached.program.is_compatible_with(&self.connection) {
-                let program = turso_core::Program::from_prepared(cached.program.clone());
-                let statement = Statement::new(
-                    program,
-                    self.connection.clone(),
-                    self.connection.get_pager(),
-                    cached.query_mode,
-                    0,
-                )?;
-                return Ok(self.new_statement(statement));
-            }
+        let sql = sql.as_ref();
+        let cached = self
+            .cached_statements
+            .lock()
+            .unwrap()
+            .get(sql, &self.connection);
+        if let Some((program, mode)) = cached {
+            let statement = Statement::new(
+                turso_core::Program::from_prepared(program),
+                self.connection.clone(),
+                self.connection.get_pager(),
+                mode,
+                0,
+            )?;
+            return Ok(self.new_statement(statement));
         }
 
-        // Not cached, prepare it fresh
+        #[cfg(not(target_family = "wasm"))]
+        let start = std::time::Instant::now();
         let statement = self
             .connection
-            .prepare(sql_str)
+            .prepare(sql)
             .map_err(|error| self.map_sync_transient_error(error))?;
-
-        // Cache it for future use
-        let cached = Arc::new(CachedStatement {
-            program: statement.get_program().prepared().clone(),
-            query_mode: statement.get_query_mode(),
-        });
+        #[cfg(not(target_family = "wasm"))]
+        let nanos = start.elapsed().as_nanos() as u64;
+        #[cfg(target_family = "wasm")]
+        let nanos = 0;
         self.cached_statements
             .lock()
             .unwrap()
-            .insert(sql_str.to_string(), cached);
-
+            .record(sql, &statement, nanos);
         Ok(self.new_statement(statement))
     }
 
@@ -1511,6 +1507,7 @@ impl TursoConnection {
                 *handle.lock().unwrap() = None;
             }
         }
+        *self.cached_statements.lock().unwrap() = StatementCache::default();
         self.connection.close()?;
         Ok(())
     }
