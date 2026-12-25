@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use std::{fs, io::Write, path::Path};
-use turso::{core::mvcc::replication::MvccLogRead, local, Builder, EncryptionOpts};
+use turso::{Builder, EncryptionOpts, core::mvcc::replication::MvccLogRead, local};
 
 #[tokio::test]
 async fn encrypted_checkpoint_and_log_restore_rows_and_receipts() -> Result<()> {
@@ -116,5 +116,79 @@ async fn async_writer_stages_receipts_in_its_own_transaction() -> Result<()> {
         let mut rows = reader.query("SELECT id FROM orders", ()).await?;
         assert_eq!(rows.next().await?.is_some(), commit);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_pin_allows_commits_and_rejects_stale_handoffs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source.db");
+    let db = local::open_for_replication(encrypted(&source)?).await?;
+    let writer = local::connect(&db)?;
+    for sql in [
+        "PRAGMA fullfsync=1",
+        "PRAGMA synchronous=FULL",
+        "PRAGMA mvcc_checkpoint_threshold=-1",
+        "CREATE TABLE items(id INTEGER PRIMARY KEY)",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ] {
+        writer.execute(sql)?;
+    }
+    let base = writer.with_mvcc_replication_snapshot(|c| Ok(c.clone()))?;
+    let mut wrong = base.clone();
+    wrong.header[0] ^= 1;
+    assert!(writer.pin_mvcc_replication_snapshot(&wrong).is_err());
+    let pin = writer.pin_mvcc_replication_snapshot(&base)?;
+    let image = fs::read(&source)?;
+    writer.execute("INSERT INTO items VALUES(1)")?;
+    writer.sync_mvcc_commit_log()?;
+    assert!(writer.with_mvcc_replication_snapshot(|_| Ok(())).is_err());
+    let _ = writer.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+    assert_eq!(fs::read(&source)?, image);
+    assert!(matches!(
+        writer.read_mvcc_replication_log(&base, 65536)?,
+        MvccLogRead::Batch { .. }
+    ));
+    drop(pin);
+    assert!(writer.pin_mvcc_replication_snapshot(&base).is_err());
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let next = writer.with_mvcc_replication_snapshot(|c| Ok(c.clone()))?;
+    assert!(writer.pin_mvcc_replication_snapshot(&base).is_err());
+    drop(writer.pin_mvcc_replication_snapshot(&next)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_prefix_is_transactional_and_requires_a_retained_anchor() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = local::open_for_replication(encrypted(&temp.path().join("queue.db"))?).await?;
+    let conn = local::connect(&db)?;
+    conn.execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY)")?;
+    for revision in 1..=4 {
+        conn.execute("BEGIN CONCURRENT")?;
+        conn.stage_mvcc_commit_receipt(revision, [revision as u8; 16])?;
+        conn.execute("COMMIT")?;
+    }
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    assert!(
+        conn.execute("DELETE FROM main.__turso_internal_mvcc_meta")
+            .is_err()
+    );
+    assert!(conn.stage_mvcc_receipt_prune(1, 3, [3; 16]).is_err());
+    conn.execute("BEGIN CONCURRENT")?;
+    assert!(conn.stage_mvcc_receipt_prune(1, 3, [9; 16]).is_err());
+    assert!(conn.stage_mvcc_receipt_prune(2, 3, [3; 16]).is_err());
+    conn.stage_mvcc_receipt_prune(1, 3, [3; 16])?;
+    assert_eq!(conn.oldest_mvcc_commit_receipt()?, Some((3, [3; 16])));
+    assert_eq!(local::connect(&db)?.mvcc_commit_receipt(1)?, Some([1; 16]));
+    conn.execute("ROLLBACK")?;
+    assert_eq!(conn.mvcc_commit_receipt(1)?, Some([1; 16]));
+    conn.execute("BEGIN CONCURRENT")?;
+    conn.stage_mvcc_receipt_prune(1, 3, [3; 16])?;
+    conn.stage_mvcc_commit_receipt(5, [5; 16])?;
+    conn.execute("COMMIT")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    assert_eq!(conn.oldest_mvcc_commit_receipt()?, Some((3, [3; 16])));
+    assert_eq!(conn.latest_mvcc_commit_receipt()?, Some((5, [5; 16])));
     Ok(())
 }

@@ -37,7 +37,11 @@ fn validate_delete(
     connection: &Arc<crate::Connection>,
 ) -> Result<Arc<Table>> {
     // Check if this is a system table that should be protected from direct writes
-    if !connection.can_modify_internal_table(tbl_name)
+    let receipt_prune = resolver.origin == crate::statement::StatementOrigin::EngineReceiptPrune
+        && namespace.database_id == crate::MAIN_DB_ID
+        && tbl_name == crate::mvcc::database::MVCC_META_TABLE_NAME;
+    if !receipt_prune
+        && !connection.can_modify_internal_table(tbl_name)
         && !connection.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(tbl_name)
     {
