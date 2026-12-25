@@ -1866,6 +1866,8 @@ fn vacuum_in_place_step(
                                 .to_string(),
                         ).into());
                     }
+                    // A replacement image can reuse every page number.
+                    source_pager.checkpoint_pages().invalidate();
                     guard.demote_connection();
                     // After demotion this connection stops reading schema-cookie state from the
                     // MV store and starts reading directly from the pager-backed DB image.

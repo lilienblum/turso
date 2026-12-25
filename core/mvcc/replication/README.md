@@ -34,6 +34,60 @@ drop(pin);
 
 While pinned, MVCC transactions may append frames but a blocking checkpoint or VACUUM cannot rewrite the main file. Limit the duration and retained log bytes. If a copy is cancelled, discard the incomplete image. Keep the database open until the guard drops and exclude external restore, file replacement and raw WAL injection throughout.
 
+### Copy only pages written since a pinned image
+
+The source can keep a process-local change tracker for a confirmed image.
+Call `pin.track_page_changes()?` before releasing the pin on the first
+full image. Store that anchor with the exact base cursor and the identifier
+of the authenticated image. The anchor holds no locks or database handles.
+
+On each later capture, acquire a new pin as above. While the pin is live,
+register a candidate anchor and ask for the pages since the confirmed one.
+
+```rust
+let candidate = pin.track_page_changes()?;
+match pin.changes_since(&confirmed)? {
+    Some(delta) => {
+        // Check both cursor bindings. Read the source's encrypted pages.
+        for page in delta.pages() {
+            let offset = u64::from(page - 1) * u64::from(delta.page_size);
+            stage_range(offset, delta.page_size)?;
+        }
+        stage_metadata(delta.base, delta.target, delta.file_size)?;
+    }
+    None => stage_full_image(&cursor)?,
+}
+drop(pin);
+// Confirm the staged image before replacing the previous anchor.
+publish_and_confirm()?;
+confirmed = candidate;
+```
+
+A page number names a position in the main file. It can contain a different
+row on every capture. Copy each page exactly as stored. Apply those ranges
+to a private copy of the original checkpoint **before** log replay, set its
+length to `file_size`, and start the new log with `target.header`. Even an
+empty page list can have a new header. Never apply the delta to a receiver
+that has already checkpointed a replayed log. A manifest that references
+unchanged ranges of older objects can represent the same image.
+
+Keep the old anchor until publication succeeds. On failure, discard the
+candidate and retry from the old anchor. Keep only the anchors you need.
+Each active anchor tracks a bitmap of distinct page numbers across all
+connections and intermediate checkpoints. A write that later fails can
+add extra pages. The next successful pin supplies their final bytes.
+
+A new database instance has no history. Never reconstruct an anchor from
+a serialized cursor. Start with a new full image on restart, after loss of
+tracking, or when `changes_since` returns `None`. A pin or I/O error aborts
+the attempt. Keep the previous confirmed image. Exclude external file
+writes, replacement, and raw WAL operations for the entire tracking period.
+
+This mechanism gives recovery at captured checkpoints plus the log suffix
+that belongs to each one. For recovery inside the previous interval, save
+the required log frames before the source truncates them. A delta cannot
+recreate intermediate transactions.
+
 ### Expire application receipts
 
 Use an exclusive maintenance publisher. Choose the oldest receipt still needed to verify any replica, retained backup or uncertain client outcome. When a consumer's position is unknown, keep its history. Start an explicit write transaction. Use `oldest_mvcc_commit_receipt` to find the current start and pass the exact first surviving revision and ID to `stage_mvcc_receipt_prune`. One transaction can stage a contiguous prefix of up to 512 rows per call. Roll back on any error. Record a fresh receipt for the maintenance transaction if your protocol assigns one to each commit. Commit and flush before advertising the new position.

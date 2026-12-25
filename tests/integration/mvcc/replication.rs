@@ -798,6 +798,53 @@ fn mvcc_replication_requires_a_new_snapshot_after_vacuum_and_reopen() {
     assert!(!exported(&writer, &after).1.is_empty());
 }
 
+#[test]
+fn mvcc_page_tracking_includes_backfill_before_a_failed_log_truncate() {
+    let path = "mvcc-tracking-truncate.db";
+    let (_db, writer, io, start) = replication_fixture(path);
+    let file = io
+        .inner
+        .open_file(path, OpenFlags::default(), false)
+        .unwrap();
+    let image = || {
+        let buffer = Arc::new(Buffer::new_temporary(file.size().unwrap() as usize));
+        let completion = Completion::new_read(buffer.clone(), |_| None);
+        io.wait_for_completion(file.pread(0, completion).unwrap())
+            .unwrap();
+        buffer.as_slice().to_vec()
+    };
+    let mut original = image();
+    let pin = writer.pin_mvcc_replication_snapshot(&start).unwrap();
+    let anchor = pin.track_page_changes().unwrap();
+    drop(pin);
+
+    // Fail after the database file has already been written and synced.
+    writer.execute("INSERT INTO t VALUES (1)").unwrap();
+    io.fail_log_truncate.store(true, Ordering::Release);
+    assert!(writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").is_err());
+    assert!(
+        original != image(),
+        "checkpoint did not reach the main file"
+    );
+    io.fail_log_truncate.store(false, Ordering::Release);
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let next = writer
+        .with_mvcc_replication_snapshot(|cursor| Ok(cursor.clone()))
+        .unwrap();
+    let pin = writer.pin_mvcc_replication_snapshot(&next).unwrap();
+    let delta = pin.changes_since(&anchor).unwrap().unwrap();
+    assert_eq!(delta.base, &start);
+    assert_eq!(delta.target, &next);
+    let after = image();
+    original.resize(delta.file_size as usize, 0);
+    let size = delta.page_size as usize;
+    for page in delta.pages() {
+        let at = (page as usize - 1) * size;
+        original[at..at + size].copy_from_slice(&after[at..at + size]);
+    }
+    assert!(original == after);
+}
+
 fn replication_fixture(
     path: &str,
 ) -> (

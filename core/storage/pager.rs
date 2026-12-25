@@ -1712,6 +1712,7 @@ impl Savepoint {
 }
 
 pub struct SharedPagerState {
+    checkpoint_pages: crate::mvcc::replication::CheckpointPages,
     init_lock: Mutex<()>,
     init_page_1: ArcSwapOption<Page>,
     // Encryption
@@ -1756,6 +1757,7 @@ impl SharedPagerState {
         };
         Ok(Self {
             init_lock: Mutex::new(()),
+            checkpoint_pages: Default::default(),
             init_page_1: ArcSwapOption::new(init_page_1),
             encryption_cipher: cipher,
             encryption_verifier,
@@ -5557,6 +5559,8 @@ impl Pager {
                         }
                         continue;
                     }
+                    // A later extension can hide a shrink from a backup reader.
+                    self.checkpoint_pages().invalidate();
                     let c = self.db_file.truncate(
                         expected as usize,
                         Completion::new_trunc(move |_| {
@@ -6605,6 +6609,10 @@ impl Pager {
         // Update cached schema cookie after modification
         self.set_schema_cookie(Some(header.schema_cookie.get()));
         Ok(IOResult::Done(result))
+    }
+
+    pub(crate) fn checkpoint_pages(&self) -> &crate::mvcc::replication::CheckpointPages {
+        &self.shared.checkpoint_pages
     }
 
     pub(crate) fn shares_database_state(&self, shared: &Arc<SharedPagerState>) -> bool {

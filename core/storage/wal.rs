@@ -5180,6 +5180,9 @@ impl WalFile {
                         self.coordination
                             .try_iter_latest_frames(oc_min_frame, oc_max_frame)?
                     };
+                    // Record the complete plan before the first write. A failed
+                    // batch can still change part of the main file.
+                    pager.checkpoint_pages().record(&to_checkpoint);
                     // sort by frame_id for read locality
                     to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
                     // Every frame we are about to backfill must be durable in

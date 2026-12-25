@@ -13,6 +13,10 @@
 //! indeterminate. Resolve it using an application receipt before retrying.
 //! The receiver contract in `core/mvcc/replication/README.md` describes cold installation and catch-up.
 
+mod changes;
+pub(crate) use changes::CheckpointPages;
+pub use changes::{MvccCheckpointAnchor, MvccCheckpointDelta};
+
 use super::persistent_storage::logical_log::{
     frame_codec::{
         frame_trailer, inspect_frame_prefix_with_chunk_size, validate_log_header,
@@ -102,6 +106,8 @@ pub enum MvccLogRead {
 /// bound. The caller must enforce a deadline or a log-size limit.
 #[must_use = "dropping the pin allows a checkpoint to rewrite the main image"]
 pub struct MvccCheckpointPin {
+    cursor: MvccLogCursor,
+    pager: Arc<crate::storage::pager::Pager>,
     store: Arc<MvStore>,
     _connection: Arc<Connection>,
 }
@@ -182,6 +188,8 @@ impl Connection {
         let store = self.mvcc_replication_store()?;
         store.try_begin_replication_read()?;
         let pin = MvccCheckpointPin {
+            cursor: base.clone(),
+            pager: self.get_pager(),
             store,
             _connection: self.clone(),
         };
@@ -189,8 +197,7 @@ impl Connection {
         // gap. The checkpoint txid alone cannot identify a fresh log header.
         let store = &pin.store;
         let id = store.replication_checkpoint_txid();
-        let pager = self.get_pager();
-        let wal = pager.wal.as_ref().ok_or(LimboError::Busy)?;
+        let wal = pin.pager.wal.as_ref().ok_or(LimboError::Busy)?;
         if id == 0
             || id != base.checkpoint_txid
             || base.offset != LOG_HDR_SIZE as u64
