@@ -66,10 +66,62 @@ impl Connection {
         Ok(receipt)
     }
 
+    /// Oldest retained receipt. Earlier identifiers must be treated as unknown.
+    pub fn oldest_mvcc_commit_receipt(self: &Arc<Self>) -> Result<Option<(u64, [u8; 16])>> {
+        self.edge_mvcc_commit_receipt("ASC")
+    }
+
+    /// Stage removal of a contiguous receipt prefix in the caller's explicit
+    /// transaction. The exact first surviving receipt must already exist.
+    /// The application must protect consumers of old receipts, serialize
+    /// pruning with publication and roll back the transaction on any error.
+    pub fn stage_mvcc_receipt_prune(
+        self: &Arc<Self>,
+        first: u64,
+        keep_from: u64,
+        keep_id: [u8; 16],
+    ) -> Result<()> {
+        self.require_mvcc_replication_role(Action::Write)?;
+        if self.get_auto_commit()
+            || self.is_closed()
+            || self.is_readonly(MAIN_DB_ID)
+            || self.is_query_only()
+            || !self.mvcc_enabled()
+            || self.n_active_writes.load(Ordering::SeqCst) > 0
+        {
+            return Err(LimboError::InvalidArgument(
+                "receipt pruning requires an explicit MVCC write transaction".into(),
+            ));
+        }
+        if first == 0
+            || first >= keep_from
+            || keep_from - first > 512
+            || self.oldest_mvcc_commit_receipt()?.map(|(r, _)| r) != Some(first)
+            || self.mvcc_commit_receipt(keep_from)? != Some(keep_id)
+        {
+            return Err(LimboError::InvalidArgument("invalid receipt prefix or anchor".into()));
+        }
+        let mut stmt = self.prepare_with_origin(
+            format!("DELETE FROM main.{MVCC_META_TABLE_NAME} WHERE rowid>=?1 AND rowid<?2 AND ({RECEIPT_FILTER}) AND v={FORMAT_VERSION}"),
+            crate::statement::StatementOrigin::EngineReceiptPrune,
+        )?;
+        stmt.bind_at(NonZeroUsize::MIN, Value::from_i64(receipt_rowid(first)?))?;
+        stmt.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(receipt_rowid(keep_from)?))?;
+        stmt.run_ignore_rows()?;
+        if stmt.n_change() != (keep_from - first) as i64 {
+            return Err(LimboError::Corrupt("non-contiguous MVCC receipt prefix".into()));
+        }
+        Ok(())
+    }
+
     pub fn latest_mvcc_commit_receipt(self: &Arc<Self>) -> Result<Option<(u64, [u8; 16])>> {
+        self.edge_mvcc_commit_receipt("DESC")
+    }
+
+    fn edge_mvcc_commit_receipt(self: &Arc<Self>, order: &str) -> Result<Option<(u64, [u8; 16])>> {
         self.require_mvcc_replication_role(Action::Read)?;
         let mut stmt = self.prepare_engine_metadata_read(&format!(
-            "SELECT rowid, k, v FROM main.{MVCC_META_TABLE_NAME} WHERE {RECEIPT_FILTER} ORDER BY rowid DESC LIMIT 1"
+            "SELECT rowid, k, v FROM main.{MVCC_META_TABLE_NAME} WHERE {RECEIPT_FILTER} ORDER BY rowid {order} LIMIT 1"
         ))?;
         let mut receipt = None;
         stmt.run_with_row_callback(|row| {

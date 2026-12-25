@@ -92,6 +92,8 @@ pub(crate) enum StatementOrigin {
     /// internal tables at open: engine SQL semantics like
     /// [`StatementOrigin::EngineMetadataRead`], run as a top-level statement.
     EngineSchemaWrite,
+    /// Only the fixed, parameterized MVCC receipt prefix deletion.
+    EngineReceiptPrune,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +115,7 @@ impl StatementOrigin {
     pub(crate) const fn is_engine(self) -> bool {
         matches!(
             self,
-            Self::InternalHelper | Self::EngineMetadataRead | Self::EngineSchemaWrite
+            Self::InternalHelper | Self::EngineMetadataRead | Self::EngineSchemaWrite | Self::EngineReceiptPrune
         )
     }
 
@@ -126,7 +128,7 @@ impl StatementOrigin {
     const fn is_top_level(self) -> bool {
         matches!(
             self,
-            Self::Root | Self::EngineMetadataRead | Self::EngineSchemaWrite
+            Self::Root | Self::EngineMetadataRead | Self::EngineSchemaWrite | Self::EngineReceiptPrune
         )
     }
 }

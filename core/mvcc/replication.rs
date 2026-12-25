@@ -97,6 +97,21 @@ pub enum MvccLogRead {
     LimitExceeded { required_bytes: u64 },
 }
 
+/// Keeps the physical main image stable while writers append MVCC frames.
+/// Drop before closing the database. Long copies can grow the log without
+/// bound. The caller must enforce a deadline or a log-size limit.
+#[must_use = "dropping the pin allows a checkpoint to rewrite the main image"]
+pub struct MvccCheckpointPin {
+    store: Arc<MvStore>,
+    _connection: Arc<Connection>,
+}
+
+impl Drop for MvccCheckpointPin {
+    fn drop(&mut self) {
+        self.store.release_vacuum_gate();
+    }
+}
+
 struct ReplicationGate<'a>(&'a MvStore);
 
 impl<'a> ReplicationGate<'a> {
@@ -152,11 +167,51 @@ impl Connection {
         })
     }
 
+    /// Pin the exact base returned by `with_mvcc_replication_snapshot`.
+    ///
+    /// A caller without filesystem cloning can return the cursor from that
+    /// callback, acquire this guard, then copy main.db while writers append.
+    /// Start copying only after success and finish all reads before drop.
+    /// A raced log append or checkpoint can return Busy. Retry from capture.
+    /// The guard excludes blocking checkpoints and VACUUM, not external file
+    /// replacement, WAL injection or other out-of-protocol mutations.
+    pub fn pin_mvcc_replication_snapshot(
+        self: &Arc<Self>,
+        base: &MvccLogCursor,
+    ) -> Result<MvccCheckpointPin> {
+        let store = self.mvcc_replication_store()?;
+        store.try_begin_replication_read()?;
+        let pin = MvccCheckpointPin {
+            store,
+            _connection: self.clone(),
+        };
+        // Revalidate after acquiring the shared gate to close the handoff
+        // gap. The checkpoint txid alone cannot identify a fresh log header.
+        let store = &pin.store;
+        let id = store.replication_checkpoint_txid();
+        let pager = self.get_pager();
+        let wal = pager.wal.as_ref().ok_or(LimboError::Busy)?;
+        if id == 0
+            || id != base.checkpoint_txid
+            || base.offset != LOG_HDR_SIZE as u64
+            || wal.get_max_frame_in_wal() != 0
+            // A freshly installed header can still have a zero logical
+            // offset until the first append publishes its frame.
+            || store.logical_log_offset() > base.offset
+            || store.get_logical_log_file().size()? != base.offset
+            || store.replication_storage()?.confirmed_replication_cursor(id)?.as_ref() != Some(base)
+        {
+            return Err(LimboError::Busy);
+        }
+        Ok(pin)
+    }
+
     /// Copy the current checkpoint while new transactions and checkpoints are excluded.
     ///
     /// First complete a blocking TRUNCATE checkpoint. Busy means a transaction
     /// raced the capture or a checkpoint is still necessary. The callback must
-    /// copy/clone the main file before returning, retain `cursor.header` as the
+    /// either copy/clone before returning or defer the copy until a successful
+    /// `pin_mvcc_replication_snapshot`. Retain `cursor.header` as the
     /// exact initial log, and publish both atomically on the receiver. Keep it
     /// short and do not reenter SQL. Callback errors release the gate.
     /// A full byte copy holds off writers for the entire copy. Where supported,

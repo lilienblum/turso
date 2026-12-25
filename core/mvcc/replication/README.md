@@ -19,6 +19,27 @@ An in-place VACUUM can assign new root pages to tables. It starts a new log gene
 3. Return from the callback as soon as the copy or clone is complete. The engine excludes new transactions and checkpoints during the callback. A full byte copy can pause a large database for the duration of local disk I/O. Reflinks shorten this interval on supported filesystems. Hash the private file and do all network transfers **after** returning.
 4. Publish the complete staged image, followed by an authenticated manifest binding its digest and length, the source identity, and the result of `MvccLogCursor::to_bytes()`. Restore the cursor with `MvccLogCursor::from_bytes()` and retain all four fields (`checkpoint_txid`, `header`, `offset`, and `crc32c`). Bind any application receipt to this same boundary. Use an authenticated channel or signed manifest for each transfer. Native checksums detect damaged or mismatched bytes.
 
+### Allow writes during a byte copy
+
+On filesystems without cloning, the callback may return the cursor instead. Keep application commits behind a short admission barrier until the shared pin succeeds. The engine rechecks the exact confirmed cursor, checkpoint timestamp, WAL position and empty log under the shared gate. A raced handoff may return Busy. Discard that attempt and retry from a fresh checkpoint.
+
+```rust
+let base = connection.with_mvcc_replication_snapshot(|cursor| Ok(cursor.clone()))?;
+let pin = connection.pin_mvcc_replication_snapshot(&base)?;
+// Resume application commits. Finish all reads from main.db before drop.
+std::fs::copy(&source, &private_image)?;
+drop(pin);
+// Hash and publish the private image with base.
+```
+
+While pinned, MVCC transactions may append frames but a blocking checkpoint or VACUUM cannot rewrite the main file. Limit the duration and retained log bytes. If a copy is cancelled, discard the incomplete image. Keep the database open until the guard drops and exclude external restore, file replacement and raw WAL injection throughout.
+
+### Expire application receipts
+
+Use an exclusive maintenance publisher. Choose the oldest receipt still needed to verify any replica, retained backup or uncertain client outcome. When a consumer's position is unknown, keep its history. Start an explicit write transaction. Use `oldest_mvcc_commit_receipt` to find the current start and pass the exact first surviving revision and ID to `stage_mvcc_receipt_prune`. One transaction can stage a contiguous prefix of up to 512 rows per call. Roll back on any error. Record a fresh receipt for the maintenance transaction if your protocol assigns one to each commit. Commit and flush before advertising the new position.
+
+This operation changes replicated metadata. It preserves the anchor and all later receipts. After pruning, an absent older identifier cannot establish either an aborted transaction or common ancestry. Keep the previous installation until a safe rebootstrap can be completed. Ordinary SQL cannot delete these rows.
+
 ## Follow the committed log
 
 Call `read_mvcc_replication_log(&after, max_bytes)` with the cursor from that checkpoint or the last durably installed batch. Run this synchronous I/O off an asynchronous request loop. Keep one trusted source for each continuation, including after restart.
