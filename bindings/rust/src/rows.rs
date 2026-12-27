@@ -86,8 +86,6 @@ impl Rows {
         if self.exhausted {
             return Ok(None);
         }
-        let columns = self.inner.column_count();
-        let next = std::future::poll_fn(|cx| self.inner.step(self.generation, columns, cx));
         // query() binds parameters. The transaction can be dropped before this
         // first call actually executes the SQL, including a prepared COMMIT.
         // Keep the original guard while a clone finishes any pending cleanup.
@@ -95,29 +93,8 @@ impl Rows {
             self._operation_guard = Some(self.inner.conn.start_statement().await?);
             self.first_step = false;
         }
-        struct Next {
-            columns: usize,
-            stmt: Statement,
-        }
-
-        impl Future for Next {
-            type Output = Result<Step>;
-
-            fn poll(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Self::Output> {
-                self.stmt.step(self.columns, cx)
-            }
-        }
-
-        assert_send_sync!(Next);
-
-        let next = Next {
-            columns: self.inner.inner.lock().unwrap().column_count(),
-            stmt: self.inner.clone(),
-        };
-
+        let columns = self.inner.column_count();
+        let next = std::future::poll_fn(|cx| self.inner.step(self.generation, columns, cx));
         match next.await {
             Ok(Step::Row(row)) => Ok(Some(row)),
             Ok(Step::Done(last_insert_rowid)) => {
