@@ -312,6 +312,7 @@ impl Statement {
                 StatementOrigin::Root
                 | StatementOrigin::InternalHelper
                 | StatementOrigin::EngineMetadataRead
+                | StatementOrigin::EngineReceiptPrune
                 | StatementOrigin::EngineSchemaWrite => (0, 0),
             },
             QueryMode::Explain => (EXPLAIN_COLUMNS.len(), 0),
