@@ -99,17 +99,24 @@ impl Connection {
             || self.oldest_mvcc_commit_receipt()?.map(|(r, _)| r) != Some(first)
             || self.mvcc_commit_receipt(keep_from)? != Some(keep_id)
         {
-            return Err(LimboError::InvalidArgument("invalid receipt prefix or anchor".into()));
+            return Err(LimboError::InvalidArgument(
+                "invalid receipt prefix or anchor".into(),
+            ));
         }
         let mut stmt = self.prepare_with_origin(
             format!("DELETE FROM main.{MVCC_META_TABLE_NAME} WHERE rowid>=?1 AND rowid<?2 AND ({RECEIPT_FILTER}) AND v={FORMAT_VERSION}"),
             crate::statement::StatementOrigin::EngineReceiptPrune,
         )?;
         stmt.bind_at(NonZeroUsize::MIN, Value::from_i64(receipt_rowid(first)?))?;
-        stmt.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(receipt_rowid(keep_from)?))?;
+        stmt.bind_at(
+            NonZeroUsize::new(2).unwrap(),
+            Value::from_i64(receipt_rowid(keep_from)?),
+        )?;
         stmt.run_ignore_rows()?;
         if stmt.n_change() != (keep_from - first) as i64 {
-            return Err(LimboError::Corrupt("non-contiguous MVCC receipt prefix".into()));
+            return Err(LimboError::Corrupt(
+                "non-contiguous MVCC receipt prefix".into(),
+            ));
         }
         Ok(())
     }

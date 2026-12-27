@@ -1456,7 +1456,8 @@ impl TursoConnection {
             return Err(sync_busy_error());
         }
         let sql = sql.as_ref();
-        let cached = self.shared
+        let cached = self
+            .shared
             .cached_statements
             .lock()
             .unwrap()
@@ -1482,7 +1483,8 @@ impl TursoConnection {
         let nanos = start.elapsed().as_nanos() as u64;
         #[cfg(target_family = "wasm")]
         let nanos = 0;
-        self.shared.cached_statements
+        self.shared
+            .cached_statements
             .lock()
             .unwrap()
             .record(sql, &statement, nanos);

@@ -115,7 +115,10 @@ impl StatementOrigin {
     pub(crate) const fn is_engine(self) -> bool {
         matches!(
             self,
-            Self::InternalHelper | Self::EngineMetadataRead | Self::EngineSchemaWrite | Self::EngineReceiptPrune
+            Self::InternalHelper
+                | Self::EngineMetadataRead
+                | Self::EngineSchemaWrite
+                | Self::EngineReceiptPrune
         )
     }
 
@@ -128,7 +131,10 @@ impl StatementOrigin {
     const fn is_top_level(self) -> bool {
         matches!(
             self,
-            Self::Root | Self::EngineMetadataRead | Self::EngineSchemaWrite | Self::EngineReceiptPrune
+            Self::Root
+                | Self::EngineMetadataRead
+                | Self::EngineSchemaWrite
+                | Self::EngineReceiptPrune
         )
     }
 }

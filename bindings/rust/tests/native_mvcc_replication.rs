@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use std::{fs, io::Write, path::Path};
-use turso::{Builder, EncryptionOpts, core::mvcc::replication::MvccLogRead, local};
+use turso::{core::mvcc::replication::MvccLogRead, local, Builder, EncryptionOpts};
 
 #[tokio::test]
 async fn encrypted_checkpoint_and_log_restore_rows_and_receipts() -> Result<()> {
@@ -170,10 +170,9 @@ async fn receipt_prefix_is_transactional_and_requires_a_retained_anchor() -> Res
         conn.execute("COMMIT")?;
     }
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
-    assert!(
-        conn.execute("DELETE FROM main.__turso_internal_mvcc_meta")
-            .is_err()
-    );
+    assert!(conn
+        .execute("DELETE FROM main.__turso_internal_mvcc_meta")
+        .is_err());
     assert!(conn.stage_mvcc_receipt_prune(1, 3, [3; 16]).is_err());
     conn.execute("BEGIN CONCURRENT")?;
     assert!(conn.stage_mvcc_receipt_prune(1, 3, [9; 16]).is_err());
