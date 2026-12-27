@@ -59,6 +59,23 @@ impl Rows {
         self.last_insert_rowid
     }
 
+    /// Exclude time spent consuming rows from the query timeout.
+    ///
+    /// Call this before the first `next()`. Each fetch uses the time left
+    /// from the same statement timeout. A wait for database I/O still counts.
+    /// Calling it after execution started, or on result rows from an earlier
+    /// execution of the statement, returns [`Error::Misuse`].
+    pub fn pause_timeout_between_rows(&mut self) -> Result<()> {
+        let mut state = self.inner.inner.lock().unwrap();
+        if self.generation != state.generation {
+            return Err(Error::Misuse(
+                "rows belong to an earlier execution of the statement".to_string(),
+            ));
+        }
+        state.stmt.pause_timeout_between_rows()?;
+        Ok(())
+    }
+
     /// Fetch the next row of this result set.
     ///
     /// Resetting or reusing the statement invalidates unfinished rows.
