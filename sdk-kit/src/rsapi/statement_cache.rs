@@ -174,7 +174,7 @@ impl StatementCache {
             return;
         }
         let program = statement.get_program().prepared();
-        let bytes = charge(sql, program);
+        let bytes = size_of::<Entry>() + sql.len() + program.estimated_cache_bytes();
         if bytes > CONNECTION_BYTES || bytes > self.budget.limit {
             return;
         }
@@ -214,25 +214,6 @@ impl Drop for StatementCache {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, Relaxed);
     }
-}
-
-// Charge vector capacity, not just SQL length. SELECT * can expand a short
-// string into a large program. Allow headroom for nested allocations such as
-// expressions and names without traversing shared schema objects.
-fn charge(sql: &str, p: &PreparedProgram) -> usize {
-    fn allocated<T>(v: &Vec<T>) -> usize {
-        v.capacity() * size_of::<T>()
-    }
-    let arrays = allocated(&p.insns)
-        + allocated(&p.cursor_ref)
-        + allocated(&p.parameters.list)
-        + allocated(&p.result_columns)
-        + allocated(&p.result_column_types)
-        + allocated(&p.result_array_decode)
-        + allocated(&p.custom_collations)
-        + allocated(&p.explain.comments)
-        + size_of_val(p.table_references.joined_tables());
-    size_of::<Entry>() + sql.len() + size_of::<PreparedProgram>() + p.sql.capacity() + arrays * 2
 }
 
 #[cfg(test)]

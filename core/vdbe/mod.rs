@@ -2866,6 +2866,24 @@ impl PrepareContext {
 }
 
 impl PreparedProgram {
+    /// Estimate the cost of retaining this program in a statement cache.
+    /// Reserve headroom for nested allocations such as names and expressions
+    /// without walking shared schema objects on every cache admission.
+    pub fn estimated_cache_bytes(&self) -> usize {
+        fn allocated<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+
+        let arrays = allocated(&self.insns)
+            + allocated(&self.cursor_ref)
+            + allocated(&self.result_columns)
+            + self.result_column_types.as_ref().map_or(0, allocated)
+            + allocated(&self.custom_collations)
+            + size_of_val(self.table_references.joined_tables())
+            + self.parameters.count() * size_of::<usize>();
+        size_of::<Self>() + self.sql.capacity() + arrays * 2
+    }
+
     pub fn is_compatible_with(&self, connection: &Connection) -> bool {
         self.prepare_context.matches_connection(connection)
     }
