@@ -215,7 +215,7 @@ impl<'a> Token<'a> {
         Token { value, token_type }
     }
     #[inline]
-    pub(crate) fn to_utf8(&self) -> String {
+    pub fn to_utf8(&self) -> String {
         String::from_utf8_lossy(self.as_bytes()).to_string()
     }
     /// # Safety

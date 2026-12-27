@@ -2305,7 +2305,7 @@ pub(super) fn begin_write_wal_header<F: File + ?Sized>(
 ///
 /// Otherwise, returns `None`.
 #[inline]
-pub(super) fn payload_overflows(
+pub fn payload_overflows(
     payload_size: usize,
     max_local_bytes: usize,
     min_local_bytes: usize,
@@ -2376,7 +2376,7 @@ impl WalHeader {
 }
 
 #[inline]
-pub(super) fn read_u32(buf: &[u8], pos: usize) -> u32 {
+pub fn read_u32(buf: &[u8], pos: usize) -> u32 {
     u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
 }
 
