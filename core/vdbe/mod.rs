@@ -80,7 +80,8 @@ use crate::{
     },
 };
 use crate::{
-    AtomicBool, CaptureDataChangesInfo, Connection, MvStore, Result, Statement, TransactionState,
+    AtomicBool, CaptureDataChangesInfo, Connection, MvStore, Result, SqlLimits, Statement,
+    TransactionState,
 };
 use branches::{mark_unlikely, unlikely};
 use builder::{CursorKey, QueryMode};
@@ -1127,8 +1128,8 @@ struct CallerRegisters {
 
 impl CallerRegisters {
     /// The value of parameter `index` of the subprogram.
-    fn parameter(&self, index: NonZero<usize>) -> Value {
-        self.registers[self.register(index)].get_value().clone()
+    fn parameter_ref(&self, index: NonZero<usize>) -> &Value {
+        self.registers[self.register(index)].get_value()
     }
 
     /// Sets parameter `index` of the subprogram to `value`.
@@ -1240,6 +1241,13 @@ pub struct ProgramState {
     /// Indicate whether an [Insn::Once] instruction at a given program counter position has already been executed, well, once.
     once: SmallVec<[u32; 4]>,
     pub(crate) execution_state: ProgramExecutionState,
+    /// Byte limits copied from the connection for this execution. The VM
+    /// reads them instead of the connection, so the whole statement execution
+    /// sees one snapshot.
+    pub(crate) sql_limits: SqlLimits,
+    /// Whether a statement execution already took its limit snapshot.
+    sql_limits_snapshot: bool,
+    returning_bytes: u64,
     /// Per-execution statement deadline derived from the connection query timeout.
     /// `None` means no timeout.
     pub(crate) query_deadline: Option<crate::MonotonicInstant>,
@@ -1475,6 +1483,9 @@ impl ProgramState {
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
+            sql_limits: SqlLimits::new(),
+            sql_limits_snapshot: false,
+            returning_bytes: 0,
             query_deadline: None,
             explicit_checkpoint_guard: None,
             parameters: Vec::new(),
@@ -1524,6 +1535,22 @@ impl ProgramState {
             mv_store_cache: None,
             pending_fresh_tx: None,
         }
+    }
+
+    /// Set the byte limits for the next instructions and for record decoding.
+    pub(crate) fn set_sql_limits(&mut self, limits: SqlLimits) {
+        self.sql_limits = limits;
+        self.registers.set_value_limit(limits.value_bytes());
+    }
+
+    /// Take the byte-limit snapshot of this statement execution once.
+    pub(crate) fn snapshot_sql_limits(&mut self, limits: SqlLimits) {
+        self.set_sql_limits(limits);
+        self.sql_limits_snapshot = true;
+    }
+
+    pub(crate) const fn has_sql_limits_snapshot(&self) -> bool {
+        self.sql_limits_snapshot
     }
 
     pub fn set_register(&mut self, idx: usize, value: Register) {
@@ -1725,6 +1752,8 @@ impl ProgramState {
         self.ended_coroutine.clear();
         self.once.clear();
         self.execution_state = ProgramExecutionState::Init;
+        self.sql_limits_snapshot = false;
+        self.returning_bytes = 0;
         self.query_deadline = None;
         self.explicit_checkpoint_guard = None;
         self.current_time = None;
@@ -2847,6 +2876,32 @@ impl PreparedProgram {
     }
 }
 
+/// Validate the value limits and the row limit of a result row before it is
+/// exposed. Every result path, including EXPLAIN and EXPLAIN QUERY PLAN,
+/// calls this helper.
+fn check_result_row(state: &ProgramState, start_reg: usize, count: usize) -> Result<()> {
+    let limits = state.sql_limits;
+    let row_limit = limits.row_bytes();
+    let mut bytes = 0u64;
+    for index in start_reg..start_reg + count {
+        let value = state.registers[index].get_value();
+        value.check_value_limit(&limits)?;
+        if row_limit.is_some() {
+            bytes = bytes.saturating_add(match value {
+                Value::Numeric(_) => 8,
+                Value::Null => 1,
+                _ => u64::try_from(value.payload_bytes()).unwrap_or(u64::MAX),
+            });
+        }
+    }
+    if let Some(limit) = row_limit {
+        if bytes > limit as u64 {
+            return Err(LimboError::TooBig);
+        }
+    }
+    Ok(())
+}
+
 /// Whether [`Program::abort_with_policy`] derives the rollback behavior from
 /// the error or unconditionally rolls back the whole transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2963,6 +3018,7 @@ impl Program {
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_COLUMNS.len());
+        state.result_row = None;
         if connection.is_closed() {
             let tx_state = connection.get_tx_state();
             if let TransactionState::Write { .. } = tx_state {
@@ -3048,6 +3104,7 @@ impl Program {
         state.registers.set_value(5, p4);
         state.registers.set_int(6, p5);
         state.registers.set_value(7, Value::from_text(comment));
+        check_result_row(state, 0, EXPLAIN_COLUMNS.len())?;
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_COLUMNS.len(),
@@ -3063,6 +3120,7 @@ impl Program {
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_QUERY_PLAN_COLUMNS.len());
+        state.result_row = None;
         loop {
             if connection.is_closed() {
                 // Connection is closed for whatever reason, rollback the transaction.
@@ -3101,6 +3159,7 @@ impl Program {
             state
                 .registers
                 .set_value(3, Value::from_text(detail.to_string()));
+            check_result_row(state, 0, EXPLAIN_QUERY_PLAN_COLUMNS.len())?;
             state.result_row = Some(Row {
                 values: &state.registers[0] as *const Register,
                 count: EXPLAIN_QUERY_PLAN_COLUMNS.len(),
@@ -3119,6 +3178,7 @@ impl Program {
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len());
+        state.result_row = None;
         if connection.is_closed() {
             // Connection is closed for whatever reason, rollback the transaction.
             let tx_state = connection.get_tx_state();
@@ -3143,6 +3203,7 @@ impl Program {
             0,
             Value::from_text(crate::translate::eqp::program_plan_json(self)),
         );
+        check_result_row(state, 0, EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len())?;
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(),
@@ -4970,6 +5031,7 @@ trait ValueIteratorExt {
         n: usize,
         dest: &mut Register,
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Option<Result<()>>;
 
     /// Skips `skip` elements, then decodes one value into each register of `dests` in order.
@@ -4981,6 +5043,7 @@ trait ValueIteratorExt {
         skip: usize,
         dests: &mut [Register],
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Result<usize>;
 }
 
@@ -4991,6 +5054,7 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         n: usize,
         dest: &mut Register,
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Option<Result<()>> {
         let mut header = self.header_section_ref();
         let mut data = self.data_section_ref();
@@ -5008,7 +5072,8 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         };
         // Update iterator state
         self.set_header_section(header);
-        let result = decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy);
+        let result =
+            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy, value_limit);
         self.set_data_section(data);
         Some(result)
     }
@@ -5022,6 +5087,7 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         skip: usize,
         dests: &mut [Register],
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Result<usize> {
         let mut header = self.header_section_ref();
         let mut data = self.data_section_ref();
@@ -5032,7 +5098,13 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
                 break;
             }
             let serial_type = read_serial_type(&mut header)?;
-            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy)?;
+            decode_serial_type_into_register(
+                serial_type,
+                &mut data,
+                dest,
+                nan_policy,
+                value_limit,
+            )?;
             decoded += 1;
         }
         self.set_header_section(header);
@@ -5139,6 +5211,7 @@ fn decode_serial_type_into_register(
     data: &mut &[u8],
     dest: &mut Register,
     nan_policy: NanPolicy,
+    value_limit: usize,
 ) -> Result<()> {
     use crate::types::Extendable;
     match serial_type {
@@ -5245,6 +5318,7 @@ fn decode_serial_type_into_register(
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Blob value".into()));
             }
+            value::check_length(content_size, value_limit)?;
             let blob_data = &data[..content_size];
             match dest {
                 Register::Value(Value::Blob(existing_blob)) => {
@@ -5260,6 +5334,7 @@ fn decode_serial_type_into_register(
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Text value".into()));
             }
+            value::check_length(content_size, value_limit)?;
             let text_data = &data[..content_size];
             match dest {
                 Register::Value(Value::Text(existing_text)) => {
@@ -5335,7 +5410,12 @@ mod tests {
     fn decode_one_text(payload: &[u8], destination: &mut Register) -> Result<()> {
         let mut iterator = crate::types::ValueIterator::new(payload)?;
         iterator
-            .nth_into_register(0, destination, NanPolicy::Null)
+            .nth_into_register(
+                0,
+                destination,
+                NanPolicy::Null,
+                crate::SqlLimits::new().value_bytes(),
+            )
             .expect("record contains one value")
     }
 
@@ -5427,7 +5507,12 @@ mod tests {
         let mut destination = Register::Value(Value::Null);
 
         let result = iterator
-            .nth_into_register(0, &mut destination, NanPolicy::Null)
+            .nth_into_register(
+                0,
+                &mut destination,
+                NanPolicy::Null,
+                crate::SqlLimits::new().value_bytes(),
+            )
             .expect("record contains one value");
 
         assert!(
