@@ -1391,6 +1391,9 @@ pub struct ProgramState {
     has_stmt_transaction: bool,
     pub(crate) n_change: AtomicI64,
     pub(crate) n_total_change: AtomicI64,
+    /// The last row ID inserted by the current run, reported once the run
+    /// completes successfully.
+    pub(crate) last_insert_rowid: Option<i64>,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     pub(crate) journal_mode_pin: Option<crate::database::JournalModeReadGuard>,
@@ -1510,6 +1513,7 @@ impl ProgramState {
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
+            last_insert_rowid: None,
             explain_state: RwLock::new(None),
             pending_fail_error: None,
             halt_in_progress: false,
@@ -1650,6 +1654,11 @@ impl ProgramState {
             )
     }
 
+    pub(crate) fn mark_failed(&mut self) {
+        self.execution_state = ProgramExecutionState::Failed;
+        self.last_insert_rowid = None;
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -1768,6 +1777,7 @@ impl ProgramState {
         self.attached_savepoint_pagers.clear();
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
+        self.last_insert_rowid = None;
         // reset has exclusive access, so no lock or atomic store is needed.
         if let Some(explain_state) = self.explain_state.get_mut() {
             explain_state.clear();
@@ -2917,7 +2927,7 @@ impl Program {
                 state.execution_state = ProgramExecutionState::Interrupted;
             }
             Err(_) => {
-                state.execution_state = ProgramExecutionState::Failed;
+                state.mark_failed();
             }
             _ => {}
         }
@@ -3229,7 +3239,7 @@ impl Program {
                 state.execution_state = ProgramExecutionState::Interrupted;
             }
             ProgramStep::Error(_) => {
-                state.execution_state = ProgramExecutionState::Failed;
+                state.mark_failed();
             }
             _ => {}
         }
