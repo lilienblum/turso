@@ -27,9 +27,9 @@ stacker = ["turso/stacker"]
 fts = ["turso/fts", "dep:tempfile", "dep:turso_core", "dep:turso_sqlite"]
 
 [dependencies]
-turso_sqlite = { path = "../../sqlite/frontend", optional = true }
-turso = { path = "../../bindings/rust", default-features = false }
-turso_core = { path = "../../core", optional = true, default-features = false, features = ["fs", "fts", "test_helper"] }
+turso_sqlite = { package = "limebase-turso-sqlite", path = "../../sqlite/frontend", optional = true }
+turso = { package = "limebase-turso", path = "../../bindings/rust", default-features = false }
+turso_core = { package = "limebase-turso-core", path = "../../core", optional = true, default-features = false, features = ["fs", "fts", "test_helper"] }
 turso_parser = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, default-features = true, features = ["full"] }

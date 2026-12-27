@@ -9,10 +9,10 @@ edition = "2021"
 cargo-fuzz = true
 
 [dependencies]
-turso_sqlite = { path = "../sqlite/frontend" }
+turso_sqlite = { package = "limebase-turso-sqlite", path = "../sqlite/frontend" }
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1.4.1", features = ["derive"] }
-turso_core = { path = "../core", features = ["fuzz", "json"] }
+turso_core = { package = "limebase-turso-core", path = "../core", features = ["fuzz", "json"] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 
 # Prevent this from interfering with workspaces
